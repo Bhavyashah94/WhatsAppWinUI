@@ -1,0 +1,453 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="WhatsApp.Desktop.Views.LinkDeviceView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:services="using:WhatsApp.Desktop.Services">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid x:Name="LayoutRoot" Padding="24" SizeChanged="LayoutRoot_SizeChanged">
+            <!-- Frosted Acrylic Card (kept carded, balanced across both QR and Phone modes) -->
+            <Border
+                x:Name="LinkCard"
+                MaxWidth="700"
+                MinHeight="392"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Center"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="32">
+                <Border.Background>
+                    <AcrylicBrush
+                        TintColor="{ThemeResource SolidBackgroundFillColorSecondary}"
+                        TintOpacity="0.86"
+                        TintLuminosityOpacity="0.88"
+                        FallbackColor="{ThemeResource SolidBackgroundFillColorSecondary}" />
+                </Border.Background>
+
+                <Grid x:Name="CardInnerGrid" RowSpacing="24">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Card Header: Back + Title -->
+                    <Grid Grid.Row="0" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="36" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="36" />
+                        </Grid.ColumnDefinitions>
+                        <Button
+                            x:Name="BackButton"
+                            Grid.Column="0"
+                            ToolTipService.ToolTip="Back"
+                            AutomationProperties.Name="Back to Welcome"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="8"
+                            Click="BackButton_Click">
+                            <FontIcon Glyph="&#xE72B;" FontSize="14" />
+                        </Button>
+                        <TextBlock
+                            x:Name="CardTitleText"
+                            Grid.Column="1"
+                            Text="Set up WhatsApp on this PC"
+                            FontSize="20"
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center"
+                            TextWrapping="WrapWholeWords"
+                            Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    </Grid>
+
+                    <!-- QR Code Mode -->
+                    <Grid x:Name="QrModeGrid" Grid.Row="1" VerticalAlignment="Center">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="QrCol0" Width="244" />
+                            <ColumnDefinition x:Name="QrColGap" Width="32" />
+                            <ColumnDefinition x:Name="QrCol1" Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- QR Container + Subtle Countdown Caption -->
+                        <StackPanel
+                            x:Name="QrVisualColumn"
+                            Grid.Row="0"
+                            Grid.Column="0"
+                            HorizontalAlignment="Center"
+                            Spacing="8">
+                            <Border
+                                x:Name="QrVisualBox"
+                                Background="{ThemeResource ControlFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="14"
+                                Width="244"
+                                Height="244"
+                                Padding="16"
+                                HorizontalAlignment="Center">
+                                <Grid>
+                                    <Image
+                                        x:Name="QrImage"
+                                        Stretch="Uniform"
+                                        Visibility="Collapsed"
+                                        AutomationProperties.Name="WhatsApp link QR code" />
+
+                                    <StackPanel
+                                        x:Name="QrLoadingPanel"
+                                        VerticalAlignment="Center"
+                                        HorizontalAlignment="Center"
+                                        Spacing="10">
+                                        <ProgressRing IsActive="True" Width="32" Height="32" />
+                                        <TextBlock
+                                            x:Name="QrLoadingText"
+                                            Text="Generating QR code..."
+                                            FontSize="13"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            TextAlignment="Center"
+                                            TextWrapping="WrapWholeWords" />
+                                    </StackPanel>
+
+                                    <!-- Frosted Acrylic Expired Overlay -->
+                                    <Border
+                                        x:Name="QrExpiredOverlay"
+                                        Visibility="Collapsed"
+                                        CornerRadius="10">
+                                        <Border.Background>
+                                            <AcrylicBrush
+                                                TintColor="{ThemeResource SolidBackgroundFillColorBase}"
+                                                TintOpacity="0.82"
+                                                FallbackColor="{ThemeResource SolidBackgroundFillColorSecondary}" />
+                                        </Border.Background>
+                                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10" Padding="12">
+                                            <TextBlock
+                                                Text="QR code expired"
+                                                FontWeight="SemiBold"
+                                                FontSize="14"
+                                                HorizontalAlignment="Center"
+                                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                            <Button
+                                                x:Name="ReloadQrButton"
+                                                Content="Click to reload"
+                                                Style="{StaticResource PillAccentButtonStyle}"
+                                                MinHeight="34"
+                                                Padding="16,6"
+                                                Click="ReloadQrButton_Click" />
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+                            </Border>
+
+                            <TextBlock
+                                x:Name="QrCountdownText"
+                                Text="QR code updates in 55s"
+                                FontSize="12"
+                                Opacity="0"
+                                HorizontalAlignment="Center"
+                                Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        </StackPanel>
+
+                        <!-- Instructions -->
+                        <StackPanel x:Name="QrInstructionsPanel" Grid.Row="0" Grid.Column="2" Spacing="14" VerticalAlignment="Center">
+                            <TextBlock
+                                Text="Scan to link this PC"
+                                FontSize="20"
+                                FontWeight="SemiBold"
+                                TextWrapping="WrapWholeWords"
+                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+
+                            <StackPanel x:Name="QrStepsPanel" Spacing="8">
+                                <TextBlock Text="1. Open WhatsApp on your phone" FontSize="14" TextWrapping="WrapWholeWords" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Text="2. Go to Menu on Android, or Settings on iPhone" FontSize="14" TextWrapping="WrapWholeWords" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Text="3. Tap Linked devices, then Link a device" FontSize="14" TextWrapping="WrapWholeWords" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Text="4. Point your phone at this screen to scan" FontSize="14" TextWrapping="WrapWholeWords" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+
+                            <InfoBar
+                                x:Name="QrInlineError"
+                                IsOpen="False"
+                                IsClosable="False"
+                                Severity="Warning" />
+
+                            <HyperlinkButton
+                                x:Name="SwitchToPhoneButton"
+                                Content="Link with phone number"
+                                Padding="0,4"
+                                Click="SwitchToPhoneButton_Click" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Phone Number Mode: Unified single-bar design inside the frosted card -->
+                    <StackPanel
+                        x:Name="PhoneModePanel"
+                        Grid.Row="1"
+                        MaxWidth="380"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Center"
+                        Spacing="20"
+                        Padding="0,8,0,8"
+                        Visibility="Collapsed">
+
+                        <!-- Subview: Enter Phone -->
+                        <StackPanel x:Name="PhoneInputPanel" Spacing="18">
+                            <StackPanel Spacing="6">
+                                <TextBlock
+                                    Text="Enter your phone number"
+                                    FontSize="20"
+                                    FontWeight="SemiBold"
+                                    TextAlignment="Center"
+                                    TextWrapping="WrapWholeWords"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                <TextBlock
+                                    Text="We'll generate a one-time code to confirm on your phone."
+                                    FontSize="13"
+                                    TextAlignment="Center"
+                                    TextWrapping="WrapWholeWords"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+
+                            <!-- Unified Split Input Bar: [ IN +91 ▾ | Phone number ] -->
+                            <Border
+                                x:Name="UnifiedPhoneBorder"
+                                Height="44"
+                                CornerRadius="8"
+                                Background="{ThemeResource ControlFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
+                                BorderThickness="1">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="1" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Button
+                                        x:Name="CountryPickerButton"
+                                        Grid.Column="0"
+                                        Height="42"
+                                        Padding="12,0"
+                                        Background="Transparent"
+                                        BorderThickness="0"
+                                        CornerRadius="7,0,0,7"
+                                        AutomationProperties.Name="Select country calling code">
+                                        <Button.Flyout>
+                                            <Flyout x:Name="CountryFlyout" Opening="CountryFlyout_Opening" Placement="BottomEdgeAlignedLeft">
+                                                <StackPanel Width="356" Spacing="8">
+                                                    <TextBox
+                                                        x:Name="CountrySearchBox"
+                                                        PlaceholderText="Search country or code (e.g. India, +91)"
+                                                        TextChanged="CountrySearchBox_TextChanged"
+                                                        KeyDown="CountrySearchBox_KeyDown" />
+                                                    <ListView
+                                                        x:Name="CountryListView"
+                                                        MaxHeight="240"
+                                                        SelectionMode="Single"
+                                                        IsItemClickEnabled="True"
+                                                        ItemClick="CountryListView_ItemClick">
+                                                        <ListView.ItemTemplate>
+                                                            <DataTemplate x:DataType="services:CountryDialEntry">
+                                                                <Grid ColumnSpacing="10" Padding="2,4">
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="28" />
+                                                                        <ColumnDefinition Width="*" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <TextBlock
+                                                                        Grid.Column="0"
+                                                                        Text="{x:Bind Iso}"
+                                                                        FontSize="12"
+                                                                        VerticalAlignment="Center"
+                                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                                    <TextBlock
+                                                                        Grid.Column="1"
+                                                                        Text="{x:Bind Name}"
+                                                                        TextTrimming="CharacterEllipsis"
+                                                                        VerticalAlignment="Center"
+                                                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                                                    <TextBlock
+                                                                        Grid.Column="2"
+                                                                        Text="{x:Bind DialPrefix}"
+                                                                        FontFamily="Consolas"
+                                                                        FontWeight="SemiBold"
+                                                                        VerticalAlignment="Center"
+                                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                                </Grid>
+                                                            </DataTemplate>
+                                                        </ListView.ItemTemplate>
+                                                    </ListView>
+                                                </StackPanel>
+                                            </Flyout>
+                                        </Button.Flyout>
+
+                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                            <TextBlock
+                                                x:Name="SelectedCountryIsoText"
+                                                Text="IN"
+                                                FontSize="12"
+                                                VerticalAlignment="Center"
+                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <TextBlock
+                                                x:Name="SelectedCountryDialText"
+                                                Text="+91"
+                                                FontFamily="Consolas"
+                                                FontWeight="SemiBold"
+                                                VerticalAlignment="Center"
+                                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                            <FontIcon Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Border
+                                        Grid.Column="1"
+                                        Background="{ThemeResource CardStrokeColorDefaultBrush}"
+                                        Margin="0,8" />
+
+                                    <TextBox
+                                        x:Name="PhoneNumberBox"
+                                        Grid.Column="2"
+                                        PlaceholderText="Phone number"
+                                        InputScope="TelephoneNumber"
+                                        MaxLength="22"
+                                        BorderThickness="0"
+                                        Background="Transparent"
+                                        VerticalAlignment="Center"
+                                        Padding="12,8"
+                                        AutomationProperties.Name="Phone number digits"
+                                        GotFocus="PhoneNumberBox_GotFocus"
+                                        LostFocus="PhoneNumberBox_LostFocus"
+                                        BeforeTextChanging="PhoneNumberBox_BeforeTextChanging"
+                                        TextChanged="PhoneNumberBox_TextChanged"
+                                        KeyDown="PhoneNumberBox_KeyDown">
+                                        <TextBox.Resources>
+                                            <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                            <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                            <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                            <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                                            <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                                            <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                                            <Thickness x:Key="TextControlBorderThemeThickness">0</Thickness>
+                                            <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                                        </TextBox.Resources>
+                                    </TextBox>
+                                </Grid>
+                            </Border>
+
+                            <TextBlock
+                                x:Name="PhoneErrorText"
+                                Margin="2,-10,2,0"
+                                FontSize="12"
+                                TextWrapping="WrapWholeWords"
+                                Visibility="Collapsed"
+                                Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+
+                            <Grid>
+                                <Button
+                                    x:Name="RequestCodeButton"
+                                    Content="Continue"
+                                    Style="{StaticResource AccentButtonStyle}"
+                                    HorizontalAlignment="Stretch"
+                                    Height="40"
+                                    CornerRadius="8"
+                                    FontWeight="SemiBold"
+                                    Click="RequestCodeButton_Click" />
+                                <ProgressRing
+                                    x:Name="PhoneBusyRing"
+                                    IsActive="False"
+                                    Width="20"
+                                    Height="20"
+                                    Visibility="Collapsed"
+                                    HorizontalAlignment="Right"
+                                    Margin="0,0,14,0" />
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Subview: 8-Char Pair Code Ready -->
+                        <StackPanel x:Name="PhoneCodePanel" Spacing="16" Visibility="Collapsed">
+                            <StackPanel Spacing="6">
+                                <TextBlock
+                                    x:Name="CodeHeaderText"
+                                    Text="Enter this code on your phone"
+                                    FontSize="20"
+                                    FontWeight="SemiBold"
+                                    TextAlignment="Center"
+                                    TextWrapping="WrapWholeWords"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                <TextBlock
+                                    x:Name="CodePhonePromptText"
+                                    Text="Check the WhatsApp notification on your phone:"
+                                    FontSize="13"
+                                    TextAlignment="Center"
+                                    TextWrapping="WrapWholeWords"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+
+                            <StackPanel
+                                x:Name="CodeTilesPanel"
+                                Orientation="Horizontal"
+                                Spacing="6"
+                                HorizontalAlignment="Center"
+                                AutomationProperties.Name="Eight character pairing code" />
+
+                            <StackPanel
+                                x:Name="PairCodeConfirmingPanel"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                HorizontalAlignment="Center"
+                                Visibility="Collapsed">
+                                <ProgressRing IsActive="True" Width="16" Height="16" />
+                                <TextBlock
+                                    Text="Confirming with your phone..."
+                                    FontSize="13"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    VerticalAlignment="Center" />
+                            </StackPanel>
+
+                            <TextBlock
+                                x:Name="PairCodeCountdownText"
+                                Text="Code expires in 3:00"
+                                FontSize="12"
+                                TextAlignment="Center"
+                                Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
+                                <Button
+                                    x:Name="RegenerateCodeButton"
+                                    Content="Generate new code"
+                                    Style="{StaticResource AccentButtonStyle}"
+                                    Visibility="Collapsed"
+                                    Click="RegenerateCodeButton_Click" />
+                                <Button
+                                    x:Name="CopyCodeButton"
+                                    Content="Copy code"
+                                    Click="CopyCodeButton_Click" />
+                                <Button
+                                    x:Name="NewCodeButton"
+                                    Content="Change number"
+                                    Click="NewCodeButton_Click" />
+                            </StackPanel>
+
+                            <TextBlock
+                                x:Name="CodeHintText"
+                                FontSize="12"
+                                TextAlignment="Center"
+                                TextWrapping="WrapWholeWords"
+                                Visibility="Collapsed"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+
+                        <HyperlinkButton
+                            x:Name="SwitchToQrButton"
+                            Content="Link with QR code"
+                            HorizontalAlignment="Center"
+                            Padding="0,4"
+                            Click="SwitchToQrButton_Click" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

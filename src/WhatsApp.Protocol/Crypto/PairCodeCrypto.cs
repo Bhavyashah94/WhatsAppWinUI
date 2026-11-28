@@ -298,6 +298,27 @@ public static class PairCodeCrypto
             : null;
     }
 
+    public static Node BuildGetCountryCodeIq(string iqId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(iqId);
+        var regNode = new Node(
+            "link_code_companion_reg",
+            new Dictionary<string, NodeValue>(StringComparer.Ordinal)
+            {
+                ["stage"] = "get_country_code"
+            });
+        return StanzaBuilder.Iq(iqId, "get", "md", StanzaBuilder.ServerPn, regNode);
+    }
+
+    public static string? ParseGetCountryCodeResponse(Node responseIq)
+    {
+        ArgumentNullException.ThrowIfNull(responseIq);
+        Node? ccNode = responseIq.GetChild("country_code")
+            ?? responseIq.GetChild("link_code_companion_reg")?.GetChild("country_code");
+        string? iso = ccNode?.GetAttr("iso");
+        return string.IsNullOrWhiteSpace(iso) ? null : iso.Trim().ToUpperInvariant();
+    }
+
     public static bool TryParsePrimaryHelloNotification(Node notificationNode, out ParsedPrimaryHello? parsed)
     {
         ArgumentNullException.ThrowIfNull(notificationNode);

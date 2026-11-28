@@ -501,4 +501,111 @@ public sealed class PairingHandlerTests
         Assert.AreEqual("888777666:9@lid", creds.Pn?.ToString());
         Assert.AreEqual("888777666:9@lid", creds.Lid?.ToString());
     }
+
+    [TestMethod]
+    public async Task QrRotation_WithSafetyBuffer_HoldsExhaustCallbackDuringGrace_AndAllowsLateScan()
+    {
+        var creds = DeviceCredentials.CreateNew();
+        var store = new RecordingDeviceStore(creds);
+        var time = new ManualTimeProvider();
+        var events = new ConcurrentQueue<WhatsAppEvent>();
+        int exhaustedCallbacks = 0;
+
+        await using var handler = new PairingHandler(
+            (_, _) => ValueTask.CompletedTask,
+            store,
+            creds,
+            e => { events.Enqueue(e); return ValueTask.CompletedTask; },
+            _ => { Interlocked.Increment(ref exhaustedCallbacks); return ValueTask.CompletedTask; },
+            new PairingOptions
+            {
+                TimeProvider = time,
+                QrDisplaySafetyBuffer = TimeSpan.FromSeconds(5)
+            });
+
+        await handler.HandleIqAsync(BuildPairDeviceIq("pd-buf", "ref-1", "ref-2"));
+        await WaitUntilAsync(() => events.Count >= 1);
+        Assert.IsTrue(events.TryDequeue(out var e1));
+        Assert.AreEqual(TimeSpan.FromSeconds(55), ((QrCodeEvent)e1!).Timeout);
+
+        // Advance 55s -> flips 5s early to ref-2 (15s display window)
+        time.Advance(TimeSpan.FromSeconds(55));
+        await WaitUntilAsync(() => events.Count >= 1);
+        Assert.IsTrue(events.TryDequeue(out var e2));
+        Assert.AreEqual(TimeSpan.FromSeconds(15), ((QrCodeEvent)e2!).Timeout);
+
+        // Advance 15s -> PairQrExhaustedEvent emitted to UI, but socket disconnect grace waits 5s
+        time.Advance(TimeSpan.FromSeconds(15));
+        await WaitUntilAsync(() => events.OfType<PairQrExhaustedEvent>().Any());
+        Assert.AreEqual(0, Volatile.Read(ref exhaustedCallbacks));
+
+        // Advancing final 5s grace invokes onQrCodesExhaustedAsync
+        time.Advance(TimeSpan.FromSeconds(5));
+        await WaitUntilAsync(() => Volatile.Read(ref exhaustedCallbacks) == 1);
+
+        // Now verify scanning right during that final 5s grace completes pairing and suppresses disconnect
+        var creds2 = DeviceCredentials.CreateNew();
+        var store2 = new RecordingDeviceStore(creds2);
+        var time2 = new ManualTimeProvider();
+        var events2 = new ConcurrentQueue<WhatsAppEvent>();
+        int exhausted2 = 0;
+
+        await using var handler2 = new PairingHandler(
+            (_, _) => ValueTask.CompletedTask,
+            store2,
+            creds2,
+            e => { events2.Enqueue(e); return ValueTask.CompletedTask; },
+            _ => { Interlocked.Increment(ref exhausted2); return ValueTask.CompletedTask; },
+            new PairingOptions
+            {
+                TimeProvider = time2,
+                QrDisplaySafetyBuffer = TimeSpan.FromSeconds(5)
+            });
+
+        await handler2.HandleIqAsync(BuildPairDeviceIq("pd-grace", "ref-a"));
+        await WaitUntilAsync(() => events2.OfType<QrCodeEvent>().Count() == 1);
+        time2.Advance(TimeSpan.FromSeconds(55));
+        await WaitUntilAsync(() => events2.OfType<PairQrExhaustedEvent>().Any());
+        Assert.AreEqual(0, Volatile.Read(ref exhausted2));
+
+        // Pair-success arrives 2s into the 5s grace buffer -> must succeed without firing exhaust disconnect!
+        time2.Advance(TimeSpan.FromSeconds(2));
+        await handler2.HandleIqAsync(BuildPairSuccessIq(creds2, creds2.AdvSecretKey, reqId: "late-ok", jid: "15550001@s.whatsapp.net"));
+        Assert.IsTrue(events2.OfType<PairSuccessEvent>().Any());
+
+        time2.Advance(TimeSpan.FromSeconds(10));
+        await Task.Delay(20);
+        Assert.AreEqual(0, Volatile.Read(ref exhausted2));
+    }
+
+    [TestMethod]
+    public async Task CancelQrRotation_StopsTimersAndSuppressesExhaustCallback()
+    {
+        var creds = DeviceCredentials.CreateNew();
+        var store = new RecordingDeviceStore(creds);
+        var time = new ManualTimeProvider();
+        var events = new ConcurrentQueue<WhatsAppEvent>();
+        int exhausted = 0;
+
+        await using var handler = new PairingHandler(
+            (_, _) => ValueTask.CompletedTask,
+            store,
+            creds,
+            e => { events.Enqueue(e); return ValueTask.CompletedTask; },
+            _ => { Interlocked.Increment(ref exhausted); return ValueTask.CompletedTask; },
+            new PairingOptions { TimeProvider = time, QrDisplaySafetyBuffer = TimeSpan.FromSeconds(5) });
+
+        await handler.HandleIqAsync(BuildPairDeviceIq("pd-stop", "ref-1", "ref-2"));
+        await WaitUntilAsync(() => events.OfType<QrCodeEvent>().Count() == 1);
+        Assert.AreEqual(1, time.ActiveTimerCount);
+
+        await handler.CancelQrRotationAsync();
+        Assert.AreEqual(0, time.ActiveTimerCount);
+
+        time.Advance(TimeSpan.FromSeconds(120));
+        await Task.Delay(20);
+        Assert.AreEqual(1, events.OfType<QrCodeEvent>().Count());
+        Assert.IsFalse(events.OfType<PairQrExhaustedEvent>().Any());
+        Assert.AreEqual(0, Volatile.Read(ref exhausted));
+    }
 }

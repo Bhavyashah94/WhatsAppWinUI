@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="MSTest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\apps\WhatsApp.Desktop\Services\OnboardingStateMachine.cs" Link="OnboardingStateMachine.cs" />
+    <Compile Include="..\..\apps\WhatsApp.Desktop\Services\DesktopStoragePaths.cs" Link="DesktopStoragePaths.cs" />
+    <Compile Include="..\..\apps\WhatsApp.Desktop\Services\CountryCallingCatalog.cs" Link="CountryCallingCatalog.cs" />
+    <Compile Include="..\..\apps\WhatsApp.Desktop\Services\PhoneNumberValidator.cs" Link="PhoneNumberValidator.cs" />
+    <EmbeddedResource Include="..\..\apps\WhatsApp.Desktop\Assets\WaCountriesV2.json" LogicalName="WhatsApp.Desktop.Assets.WaCountriesV2.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\WhatsApp.Protocol\WhatsApp.Protocol.csproj" />
+  </ItemGroup>
+</Project>

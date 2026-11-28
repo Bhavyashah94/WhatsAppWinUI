@@ -9,6 +9,7 @@ public abstract record WhatsAppEvent;
 
 public sealed record QrCodeEvent(string QrData, TimeSpan Timeout) : WhatsAppEvent;
 public sealed record PairCodeEvent(string Code, string PhoneNumber, TimeSpan Timeout) : WhatsAppEvent;
+public sealed record PairCodeConfirmingEvent : WhatsAppEvent;
 public sealed record PairCodeRefreshRequestedEvent : WhatsAppEvent;
 public sealed record PairSuccessEvent(string PnJid, string? LidJid) : WhatsAppEvent;
 public sealed record PairErrorEvent(string? PnJid, string? LidJid, int ErrorCode, string ErrorText) : WhatsAppEvent;

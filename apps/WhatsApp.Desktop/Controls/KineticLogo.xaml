@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="WhatsApp.Desktop.Controls.KineticLogo"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Foreground="{ThemeResource TextFillColorPrimaryBrush}">
+
+    <Viewbox Stretch="Uniform">
+        <Canvas Width="64" Height="64" RenderTransformOrigin="0.5,0.5">
+            <Canvas.RenderTransform>
+                <RotateTransform Angle="-14" CenterX="32" CenterY="32" />
+            </Canvas.RenderTransform>
+            <Rectangle Canvas.Left="9" Canvas.Top="21" Width="9" Height="24" RadiusX="4.5" RadiusY="4.5"
+                       Fill="{x:Bind Foreground, Mode=OneWay}" />
+            <Rectangle Canvas.Left="22" Canvas.Top="13" Width="9" Height="38" RadiusX="4.5" RadiusY="4.5"
+                       Fill="{x:Bind Foreground, Mode=OneWay}" />
+            <Rectangle Canvas.Left="35" Canvas.Top="19" Width="9" Height="28" RadiusX="4.5" RadiusY="4.5"
+                       Fill="{x:Bind Foreground, Mode=OneWay}" />
+            <Rectangle Canvas.Left="48" Canvas.Top="15" Width="9" Height="22" RadiusX="4.5" RadiusY="4.5"
+                       Fill="{x:Bind Foreground, Mode=OneWay}" />
+        </Canvas>
+    </Viewbox>
+</UserControl>

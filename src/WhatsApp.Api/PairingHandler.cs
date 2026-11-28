@@ -27,9 +27,11 @@ public sealed class PairingOptions
 {
     public static readonly TimeSpan DefaultInitialQrTimeout = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan DefaultSubsequentQrTimeout = TimeSpan.FromSeconds(20);
+    public static readonly TimeSpan DefaultQrDisplaySafetyBuffer = TimeSpan.FromSeconds(5);
 
     public TimeSpan InitialQrTimeout { get; init; } = DefaultInitialQrTimeout;
     public TimeSpan SubsequentQrTimeout { get; init; } = DefaultSubsequentQrTimeout;
+    public TimeSpan QrDisplaySafetyBuffer { get; init; } = TimeSpan.Zero;
     public CompanionWebClientType ClientType { get; init; } = CompanionWebClientType.Chrome;
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 }
@@ -188,6 +190,69 @@ public sealed class PairingHandler : IAsyncDisposable
         return code;
     }
 
+    /// <summary>
+    /// Cancels any active uncompleted phone-number pair-code flow so a new number can be requested cleanly.
+    /// </summary>
+    public async Task CancelPairCodeFlowAsync(CancellationToken ct = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+        await _pairLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            _pairCodeState = null;
+        }
+        finally
+        {
+            _pairLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Stops any active QR rotation timer without closing the underlying connection (for example when switching to phone-number linking).
+    /// </summary>
+    public async Task CancelQrRotationAsync(CancellationToken ct = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previousCts;
+        Task? previousTask;
+
+        await _pairLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            (previousCts, previousTask) = DetachQrRotationLocked();
+        }
+        finally
+        {
+            _pairLock.Release();
+        }
+
+        await CancelAndAwaitRotationAsync(previousCts, previousTask).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Queries WhatsApp's MD endpoint (<c>stage="get_country_code"</c>) for the client's Geo-IP
+    /// ISO 3166-1 alpha-2 country code so companion phone linking can pre-select the country picker.
+    /// </summary>
+    public async Task<string?> GetLinkCountryIsoAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_sendIqAsync is null)
+        {
+            return null;
+        }
+
+        Node iq = PairCodeCrypto.BuildGetCountryCodeIq(NextRequestId());
+        Node resp = await _sendIqAsync(iq, ct).ConfigureAwait(false);
+        return PairCodeCrypto.ParseGetCountryCodeResponse(resp);
+    }
+
     public async ValueTask<bool> HandleNotificationAsync(Node notificationNode, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(notificationNode);
@@ -230,6 +295,8 @@ public sealed class PairingHandler : IAsyncDisposable
         byte[] wrappedBundle;
         string phoneDigits;
         byte[] pairingRef;
+        bool emitRefresh = false;
+        bool emitTooManyAttempts = false;
 
         await _pairLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -240,33 +307,63 @@ public sealed class PairingHandler : IAsyncDisposable
                 return;
             }
 
-            if (_options.TimeProvider.GetUtcNow() > state.ExpiresAtUtc
-                || state.PrimaryHelloCount >= PairCodeCrypto.MaxPrimaryHelloAttempts
-                || !state.PairingRef.AsSpan().SequenceEqual(hello.PairingRef))
+            if (!state.PairingRef.AsSpan().SequenceEqual(hello.PairingRef))
             {
                 return;
             }
 
-            state.PrimaryHelloCount++;
-            byte[] primaryEphPub = PairCodeCrypto.DecryptPrimaryEphemeralPublicKey(hello.WrappedPrimaryEphemeralPub, state.Code);
-            WrappedKeyBundleResult bundle = PairCodeCrypto.PrepareKeyBundle(
-                state.EphemeralKeyPair,
-                primaryEphPub,
-                hello.PrimaryIdentityPub,
-                _credentials.IdentityKey);
+            if (_options.TimeProvider.GetUtcNow() > state.ExpiresAtUtc)
+            {
+                emitRefresh = true;
+                wrappedBundle = [];
+                phoneDigits = string.Empty;
+                pairingRef = [];
+            }
+            else if (state.PrimaryHelloCount >= PairCodeCrypto.MaxPrimaryHelloAttempts)
+            {
+                emitTooManyAttempts = true;
+                _pairCodeState = null;
+                wrappedBundle = [];
+                phoneDigits = string.Empty;
+                pairingRef = [];
+            }
+            else
+            {
+                state.PrimaryHelloCount++;
+                byte[] primaryEphPub = PairCodeCrypto.DecryptPrimaryEphemeralPublicKey(hello.WrappedPrimaryEphemeralPub, state.Code);
+                WrappedKeyBundleResult bundle = PairCodeCrypto.PrepareKeyBundle(
+                    state.EphemeralKeyPair,
+                    primaryEphPub,
+                    hello.PrimaryIdentityPub,
+                    _credentials.IdentityKey);
 
-            // Pre-wire durability: persist derived AdvSecretKey before sending companion_finish.
-            _credentials.AdvSecretKey = bundle.AdvSecretKey;
-            await _deviceStore.SaveAsync(_credentials, ct).ConfigureAwait(false);
+                // Pre-wire durability: persist derived AdvSecretKey before sending companion_finish.
+                _credentials.AdvSecretKey = bundle.AdvSecretKey;
+                await _deviceStore.SaveAsync(_credentials, ct).ConfigureAwait(false);
 
-            wrappedBundle = bundle.WrappedBundle;
-            phoneDigits = state.PhoneDigits;
-            pairingRef = state.PairingRef;
+                wrappedBundle = bundle.WrappedBundle;
+                phoneDigits = state.PhoneDigits;
+                pairingRef = state.PairingRef;
+            }
         }
         finally
         {
             _pairLock.Release();
         }
+
+        if (emitRefresh)
+        {
+            await _emitEventAsync(new PairCodeRefreshRequestedEvent()).ConfigureAwait(false);
+            return;
+        }
+
+        if (emitTooManyAttempts)
+        {
+            await _emitEventAsync(new PairErrorEvent(null, null, 400, "Too many code attempts. Generate a new code.")).ConfigureAwait(false);
+            return;
+        }
+
+        await _emitEventAsync(new PairCodeConfirmingEvent()).ConfigureAwait(false);
 
         Node finishIq = PairCodeCrypto.BuildCompanionFinishIq(
             NextRequestId(),
@@ -275,7 +372,18 @@ public sealed class PairingHandler : IAsyncDisposable
             _credentials.IdentityKey.PublicKey,
             pairingRef);
 
-        await _sendIqAsync(finishIq, ct).ConfigureAwait(false);
+        try
+        {
+            await _sendIqAsync(finishIq, ct).ConfigureAwait(false);
+        }
+        catch (IqException iqEx)
+        {
+            await _emitEventAsync(new PairErrorEvent(
+                null,
+                null,
+                iqEx.ErrorCode ?? 500,
+                iqEx.ErrorText ?? iqEx.Message)).ConfigureAwait(false);
+        }
     }
 
     private string NextRequestId() =>
@@ -476,6 +584,8 @@ public sealed class PairingHandler : IAsyncDisposable
         CancellationToken token = cts.Token;
         try
         {
+            TimeSpan rawBuffer = _options.QrDisplaySafetyBuffer;
+            TimeSpan lastRefGrace = TimeSpan.Zero;
             for (int i = 0; i < refs.Count; i++)
             {
                 if (token.IsCancellationRequested)
@@ -483,15 +593,36 @@ public sealed class PairingHandler : IAsyncDisposable
                     return;
                 }
 
-                TimeSpan timeout = i == 0 ? _options.InitialQrTimeout : _options.SubsequentQrTimeout;
-                string qrData = PairingCrypto.MakeQrData(_credentials, refs[i], _options.ClientType);
-                await _emitEventAsync(new QrCodeEvent(qrData, timeout)).ConfigureAwait(false);
+                TimeSpan serverTimeout = i == 0 ? _options.InitialQrTimeout : _options.SubsequentQrTimeout;
+                TimeSpan effectiveBuffer = rawBuffer > TimeSpan.Zero && serverTimeout > rawBuffer + TimeSpan.FromSeconds(1)
+                    ? rawBuffer
+                    : TimeSpan.Zero;
+                TimeSpan displayTimeout = serverTimeout - effectiveBuffer;
+                if (i == refs.Count - 1)
+                {
+                    lastRefGrace = effectiveBuffer;
+                }
 
-                await Task.Delay(timeout, _options.TimeProvider, token).ConfigureAwait(false);
+                string qrData = PairingCrypto.MakeQrData(_credentials, refs[i], _options.ClientType);
+                await _emitEventAsync(new QrCodeEvent(qrData, displayTimeout)).ConfigureAwait(false);
+
+                await Task.Delay(displayTimeout, _options.TimeProvider, token).ConfigureAwait(false);
             }
 
             if (!token.IsCancellationRequested)
             {
+                await _emitEventAsync(new PairQrExhaustedEvent()).ConfigureAwait(false);
+
+                if (lastRefGrace > TimeSpan.Zero)
+                {
+                    await Task.Delay(lastRefGrace, _options.TimeProvider, token).ConfigureAwait(false);
+                }
+
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 bool pairCodeOutstanding;
                 await _pairLock.WaitAsync(token).ConfigureAwait(false);
                 try
@@ -504,7 +635,6 @@ public sealed class PairingHandler : IAsyncDisposable
                     _pairLock.Release();
                 }
 
-                await _emitEventAsync(new PairQrExhaustedEvent()).ConfigureAwait(false);
                 if (!pairCodeOutstanding && _onQrCodesExhaustedAsync is not null)
                 {
                     await _onQrCodesExhaustedAsync(token).ConfigureAwait(false);

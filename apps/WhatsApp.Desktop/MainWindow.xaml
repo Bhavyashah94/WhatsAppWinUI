@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="WhatsApp.Desktop.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:WhatsApp.Desktop.Controls"
+    xmlns:views="using:WhatsApp.Desktop.Views"
+    Title="WhatsApp">
+
+    <Window.SystemBackdrop>
+        <DesktopAcrylicBackdrop />
+    </Window.SystemBackdrop>
+
+    <Grid x:Name="RootGrid" ActualThemeChanged="RootGrid_ActualThemeChanged">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="36" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Minimal Windows 11 Custom TitleBar -->
+        <Grid Grid.Row="0" x:Name="TitleBarDragArea" Background="Transparent" Padding="14,0,140,0">
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <controls:KineticLogo Width="16" Height="16" VerticalAlignment="Center" />
+                <TextBlock
+                    Text="WhatsApp"
+                    FontSize="12"
+                    FontWeight="Medium"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    VerticalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Active Onboarding Stage -->
+        <Grid Grid.Row="1">
+            <views:WelcomeView x:Name="WelcomeScreen" Visibility="Collapsed" />
+            <views:LinkDeviceView x:Name="LinkScreen" Visibility="Collapsed" />
+            <views:ConnectingView x:Name="ConnectingScreen" Visibility="Visible" />
+        </Grid>
+    </Grid>
+</Window>

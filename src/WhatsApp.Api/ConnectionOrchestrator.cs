@@ -24,6 +24,7 @@ public sealed class ConnectionOrchestratorOptions
     public bool AutoSendActiveIq { get; init; } = true;
     public bool AutoUploadPreKeys { get; init; } = true;
     public bool AutoSyncAppState { get; init; } = true;
+    public bool ReconnectOnQrExhausted { get; init; } = true;
     public bool ForcePreKeyUpload { get; init; }
     public int WantedPreKeyCount { get; init; } = PreKeyUploader.DefaultWantedCount;
     public StanzaHandlers? ExternalHandlers { get; init; }
@@ -103,6 +104,7 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
     }
 
     public ChannelReader<WhatsAppEvent> Events => _events.Reader;
+    public bool IsRunning => _runTask is { IsCompleted: false };
     public long CurrentGeneration => Volatile.Read(ref _generation);
     public NoiseSessionSocket? ActiveSocket => Volatile.Read(ref _activeSocket);
     public IqClient? ActiveIqClient => Volatile.Read(ref _activeIqClient);
@@ -328,7 +330,7 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                 _events.Writer,
                 onQrCodesExhaustedAsync: _ =>
                 {
-                    SignalDisconnect(new SessionOutcome("QR codes exhausted", StopReconnect: false));
+                    SignalDisconnect(new SessionOutcome("QR codes exhausted", StopReconnect: !_options.ReconnectOnQrExhausted));
                     return ValueTask.CompletedTask;
                 },
                 options: _options.PairingOptions,

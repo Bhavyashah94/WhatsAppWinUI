@@ -11,6 +11,7 @@ A self-contained **.NET 10** (`net10.0`) implementation of the WhatsApp Multi-De
 The solution follows a strict **Sans-I/O protocol boundary** with Central Package Management (`Directory.Packages.props`) and SDK version pinning (`global.json` -> `.NET 10.0.404`):
 
 ```text
+apps/WhatsApp.Desktop            -> Native Windows 11 WinUI 3 desktop client (First-Run onboarding, QR & Phone-Code pairing, isolated %LocalAppData%\WhatsAppDesktop\wa.db)
 apps/WhatsApp.Cli                -> Thin console/UI boundary consuming WhatsApp.Api
         │
         ▼
@@ -55,9 +56,9 @@ src/WhatsApp.WaProto             -> Self-contained Grpc.Tools protoc codegen fro
 | **Phase 7** | 1:1/group E2EE messaging, retry/PDO backfill, rich messages (reactions/edits/revokes/polls/events/pins/drafts/presence), MMS upload/download, `HistorySync` | Complete |
 | **Phase 8** | **8A** Groups (`w:g2`/`w:mex`) + Group History Sharing; **8B** Communities (`CAG` & subgroups); **8C** Statuses/Stories (`status@broadcast`, `GroupStatusV2`, music/Q&A/sticker/privacy/mute); **8D** Account/Privacy/Profile/Contacts/ChatActions/Safety; **8E** Reupload Recovery, Comments, Broadcasts, FTS5 & PQ/CoexV2 Hardening | Complete |
 | **Phase 9** | **9A** Channels/Newsletters (`w:mex`, `xmlns="newsletter"`, plaintext `/mms/newsletter-*`); **9B** Business/Catalogs/Labels/Quick Replies/Blocking; **9C** Meta AI/Bots (`xmlns="bot"`, `msmsg` AES-GCM, `AIRichResponseMessage`, `BotFeedbackMessage`) | Complete |
-| **Phase 10** | VoIP & WebRTC Calling (`<call>` signaling, ICE/TURN/DTLS-SRTP media loop, group calls, call logs) | Planned |
-| **Phase 11** | End-to-end headless CLI live verification harness (`apps/WhatsApp.Cli`) | Planned |
-| **Phase 12** | Native Windows 11 WinUI 3 Desktop Client (`apps/WhatsApp.Desktop`) | Planned |
+| **Phase 10** | VoIP & WebRTC Calling (`<call>` signaling, ICE/TURN/DTLS-SRTP media loop, group calls, call logs) | Complete |
+| **Phase 11** | End-to-end headless CLI live verification harness (`apps/WhatsApp.Cli`) | Complete |
+| **Phase 12** | Native Windows 11 WinUI 3 Desktop Client (`apps/WhatsApp.Desktop`) | In Progress (First-Run Onboarding & Pairing) |
 
 See [`docs/MASTER_PLAN.md`](docs/MASTER_PLAN.md) for detailed design invariants and milestone plans, and [`docs/LIVE_WEB_VS_RUST_DIFF.md`](docs/LIVE_WEB_VS_RUST_DIFF.md) for the running live `web.whatsapp.com` vs `whatsapp-rust` differential audit log.
 
@@ -65,12 +66,18 @@ See [`docs/MASTER_PLAN.md`](docs/MASTER_PLAN.md) for detailed design invariants 
 
 ## Building & Testing
 
-**Prerequisites:** [.NET 10 SDK](https://dotnet.microsoft.com/) (`10.0.404` or compatible roll-forward per `global.json`).
+**Prerequisites:** [.NET 10 SDK](https://dotnet.microsoft.com/) (`10.0.404` or compatible roll-forward per `global.json`) and Windows 10/11 (`x64`) for the WinUI 3 desktop host.
 
 ```bash
 dotnet restore WhatsApp.sln
-dotnet build WhatsApp.sln --no-restore
-dotnet test WhatsApp.sln --no-build
+dotnet build WhatsApp.sln -p:Platform=x64 --no-restore
+dotnet test WhatsApp.sln -p:Platform=x64 --no-build
+```
+
+Run the WinUI 3 desktop app locally (unpackaged):
+
+```powershell
+dotnet run --project apps/WhatsApp.Desktop/WhatsApp.Desktop.csproj -p:Platform=x64
 ```
 
 All unit tests use deterministic synthetic fixtures and run completely offline with zero external dependencies.

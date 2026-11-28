@@ -67,6 +67,17 @@ public sealed class PairCodeAndProtocolUtilsTests
             new("link_code_companion_reg", new Node[] { new("link_code_pairing_ref", refBytes) })
         });
         CollectionAssert.AreEqual(refBytes, PairCodeCrypto.ParseCompanionHelloResponse(respIq));
+
+        Node countryIq = PairCodeCrypto.BuildGetCountryCodeIq("cc-1");
+        Assert.AreEqual("get", countryIq.GetAttr("type"));
+        Assert.AreEqual("md", countryIq.GetAttr("xmlns"));
+        Assert.AreEqual("get_country_code", countryIq.GetChild("link_code_companion_reg")!.GetAttr("stage"));
+
+        var countryResp = new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+        {
+            new("country_code", new Dictionary<string, NodeValue> { ["iso"] = "in" })
+        });
+        Assert.AreEqual("IN", PairCodeCrypto.ParseGetCountryCodeResponse(countryResp));
     }
 
     [TestMethod]

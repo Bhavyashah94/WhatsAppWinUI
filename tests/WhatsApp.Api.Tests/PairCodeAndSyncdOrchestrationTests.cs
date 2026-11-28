@@ -95,10 +95,99 @@ public sealed class PairCodeAndSyncdOrchestrationTests
         bool handled = await handler.HandleNotificationAsync(primaryHelloNotif);
         Assert.IsTrue(handled);
         Assert.IsTrue(sawFinishIq);
+        Assert.IsTrue(events.OfType<PairCodeConfirmingEvent>().Any());
         Assert.IsTrue(sentStanzas.Any(n => n.Tag == "ack" && n.GetAttr("id") == "notif-pc-1"));
         Assert.IsNotNull(storedAdvDuringFinish);
         CollectionAssert.AreNotEqual(originalAdv, storedAdvDuringFinish);
         CollectionAssert.AreEqual(creds.AdvSecretKey, storedAdvDuringFinish);
+    }
+
+    [TestMethod]
+    public async Task PairingHandler_PrimaryHelloExceedingMaxAttempts_EmitsPairErrorEvent()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        var creds = await backend.Device.LoadOrCreateAsync();
+        var primaryEph = Curve25519.GenerateKeyPair();
+        var primaryId = Curve25519.GenerateKeyPair();
+        byte[] pairingRef = [0x09, 0x08, 0x07, 0x06];
+        var events = new List<WhatsAppEvent>();
+
+        await using var handler = new PairingHandler(
+            (_, _) => ValueTask.CompletedTask,
+            backend.Device,
+            creds,
+            ev => { events.Add(ev); return ValueTask.CompletedTask; },
+            sendIqAsync: (iq, _) =>
+            {
+                string? stage = iq.GetChild("link_code_companion_reg")?.GetAttr("stage");
+                if (stage == "companion_hello")
+                {
+                    return ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+                    {
+                        new("link_code_companion_reg", new Node[] { new("link_code_pairing_ref", pairingRef) })
+                    }));
+                }
+                return ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }));
+            });
+
+        string code = await handler.RequestPairCodeAsync(new PairCodeOptions { PhoneNumber = "15551234567" });
+        byte[] wrappedPrimaryEph = PairCodeCrypto.EncryptEphemeralPublicKey(primaryEph.PublicKey, code);
+
+        Node MakePrimaryHello(string id) => new(
+            "notification",
+            new Dictionary<string, NodeValue> { ["id"] = id, ["from"] = StanzaBuilder.ServerPn, ["type"] = "link_code_companion_reg" },
+            new Node[]
+            {
+                new("link_code_companion_reg", new Dictionary<string, NodeValue> { ["stage"] = "primary_hello" }, new Node[]
+                {
+                    new("link_code_pairing_wrapped_primary_ephemeral_pub", wrappedPrimaryEph),
+                    new("primary_identity_pub", primaryId.PublicKey),
+                    new("link_code_pairing_ref", pairingRef)
+                })
+            });
+
+        for (int i = 1; i <= PairCodeCrypto.MaxPrimaryHelloAttempts; i++)
+        {
+            Assert.IsTrue(await handler.HandleNotificationAsync(MakePrimaryHello($"n-{i}")));
+        }
+        Assert.AreEqual(PairCodeCrypto.MaxPrimaryHelloAttempts, events.OfType<PairCodeConfirmingEvent>().Count());
+        Assert.IsFalse(events.OfType<PairErrorEvent>().Any());
+
+        Assert.IsTrue(await handler.HandleNotificationAsync(MakePrimaryHello("n-over")));
+        var err = events.OfType<PairErrorEvent>().Single();
+        StringAssert.Contains(err.ErrorText, "Too many");
+    }
+
+    [TestMethod]
+    public async Task PairingHandler_CancelPairCodeFlow_AllowsImmediateReRequest()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        var creds = await backend.Device.LoadOrCreateAsync();
+        int helloCount = 0;
+
+        await using var handler = new PairingHandler(
+            (_, _) => ValueTask.CompletedTask,
+            backend.Device,
+            creds,
+            _ => ValueTask.CompletedTask,
+            sendIqAsync: (iq, _) =>
+            {
+                helloCount++;
+                return ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+                {
+                    new("link_code_companion_reg", new Node[] { new("link_code_pairing_ref", new byte[] { 1, 2, 3 }) })
+                }));
+            });
+
+        string code1 = await handler.RequestPairCodeAsync(new PairCodeOptions { PhoneNumber = "919876543210" });
+        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
+            handler.RequestPairCodeAsync(new PairCodeOptions { PhoneNumber = "919876543211" }));
+
+        await handler.CancelPairCodeFlowAsync();
+        string code2 = await handler.RequestPairCodeAsync(new PairCodeOptions { PhoneNumber = "919876543211" });
+        Assert.IsTrue(PairCodeCrypto.ValidateCode(code1));
+        Assert.IsTrue(PairCodeCrypto.ValidateCode(code2));
+        Assert.AreEqual(2, helloCount);
     }
 
     [TestMethod]
