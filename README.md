@@ -58,7 +58,7 @@ src/WhatsApp.WaProto             -> Self-contained Grpc.Tools protoc codegen fro
 | **Phase 9** | **9A** Channels/Newsletters (`w:mex`, `xmlns="newsletter"`, plaintext `/mms/newsletter-*`); **9B** Business/Catalogs/Labels/Quick Replies/Blocking; **9C** Meta AI/Bots (`xmlns="bot"`, `msmsg` AES-GCM, `AIRichResponseMessage`, `BotFeedbackMessage`) | Complete |
 | **Phase 10** | VoIP & WebRTC Calling (`<call>` signaling, ICE/TURN/DTLS-SRTP media loop, group calls, call logs) | Complete |
 | **Phase 11** | End-to-end headless CLI live verification harness (`apps/WhatsApp.Cli`) | Complete |
-| **Phase 12** | Native Windows 11 WinUI 3 Desktop Client (`apps/WhatsApp.Desktop`) | In Progress (First-Run Onboarding & Pairing) |
+| **Phase 12** | Native Windows 11 WinUI 3 Desktop Client (`apps/WhatsApp.Desktop`) — 12A onboarding/pairing ✅; 12B conversation timeline, 12C offline-first boot, 12D settings, 12E security, 12F OS integration pending. See [`docs/PHASE12_PLAN.md`](docs/PHASE12_PLAN.md) | In Progress |
 
 See [`docs/MASTER_PLAN.md`](docs/MASTER_PLAN.md) for detailed design invariants and milestone plans, and [`docs/LIVE_WEB_VS_RUST_DIFF.md`](docs/LIVE_WEB_VS_RUST_DIFF.md) for the running live `web.whatsapp.com` vs `whatsapp-rust` differential audit log.
 

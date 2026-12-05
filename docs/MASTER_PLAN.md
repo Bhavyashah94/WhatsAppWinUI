@@ -153,8 +153,13 @@ src/WhatsApp.Api          src/WhatsApp.Storage.Sqlite   src/WhatsApp.Transport
   * **Phase 11C — Account, Privacy, Syncd Mutations, Communities, Newsletters, Status, Business & VoIP Call CLI:** Syncd pin/mute/archive/star/disappearing/block actions, profile/privacy/disappearing defaults, communities, newsletters, status updates, business profile/catalog, live VoIP 1:1/group call setup & teardown, and a repeatable live verification checklist.
 
 ### Phase 12 — WinUI 3 Desktop Client (`apps/WhatsApp.Desktop`)
+> **Detailed, auditable breakdown:** [`docs/PHASE12_PLAN.md`](PHASE12_PLAN.md). The list below is scope,
+> not status — see the plan for what is actually built.
+
 * Native Windows 11 WinUI 3 client consuming `WhatsApp.Api` commands and `WhatsAppEvent` channels strictly over the clean UI boundary:
-  * **Core Messaging & Media Workspace:** Chat list (`GetChatsAsync`, pins/archives/drafts/unreads), FTS5 global search, rich message rendering/composer, drag-and-drop/clipboard attachments, safety-number viewer.
-  * **Desktop Settings & Preferences:** `SqliteBackend` local preferences store + Settings UI (Account/Profile, Privacy & Blocked contacts, Chats/Theme/Wallpaper/Auto-download rules/Download folder, Desktop Notification & Sound prefs, Storage/LRU cache & Linked Devices, Network/Proxy).
-  * **Client-Side Media & Security Helpers:** JPEG thumbnail/dimension prep, Opus/OGG voice-note recording/waveform generation, Windows DPAPI / SQLCipher at-rest credential/DB encryption, and Windows Hello lock gate (`LockChatAction`).
-  * **Windows 11 OS Integrations:** System tray / background run, Windows App Notifications (Toast + inline quick reply), `whatsapp://` & `wa.me` protocol deep-link handling, single-instance + multi-account switcher (`device_id`), and key/token-redacted diagnostic logging.
+  * **12A ✅ Onboarding & Pairing:** Welcome / QR / Phone-code linking, `KineticLogo`, country catalog, phone validation, connecting + post-pair sync funnel.
+  * **12B Conversation Surface:** chat list ✅ (`GetChatsAsync`, pins/archives/drafts/unreads, filters, resizable sidebar) **and** message timeline + composer + media + receipts/presence ⬜ — the timeline is currently a placeholder (`MainShellView.xaml:758`), so the app cannot yet read or send a message.
+  * **12C Offline-First Boot & Honest Sync Progress:** boot from SQLite before any network call; indeterminate progress until a real server figure exists; `endOfRecent` sentinel; 1200 s pause subsystem.
+  * **12D Desktop Settings & Preferences:** `SqliteBackend` local preferences store + Settings UI (Account/Profile, Privacy & Blocked contacts, Chats/Theme/Wallpaper/Auto-download rules/Download folder, Desktop Notification & Sound prefs, Storage/LRU cache & Linked Devices, Network/Proxy).
+  * **12E Client-Side Media & Security Helpers:** JPEG thumbnail/dimension prep, Opus/OGG voice-note recording/waveform generation, Windows DPAPI / SQLCipher at-rest credential/DB encryption, and Windows Hello lock gate (`LockChatAction`).
+  * **12F Windows 11 OS Integrations:** System tray / background run, Windows App Notifications (Toast + inline quick reply), `whatsapp://` & `wa.me` protocol deep-link handling, single-instance + multi-account switcher (`device_id`), and key/token-redacted diagnostic logging.
