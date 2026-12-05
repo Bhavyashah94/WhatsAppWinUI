@@ -38,7 +38,7 @@ public sealed class CliRuntime : IAsyncDisposable
     private readonly CliOptions _options;
     private readonly IWhatsAppBackend _backend;
     private readonly ITransportFactory _transportFactory;
-    private readonly IHttpClient _httpClient;
+    private readonly CliFaultInjectingHttpClient _httpClient;
     private readonly ConnectionOrchestratorOptions? _orchestratorOverrides;
     private readonly TextWriter _out;
     private readonly TimeProvider _timeProvider;
@@ -58,6 +58,7 @@ public sealed class CliRuntime : IAsyncDisposable
     public CliOptions Options => _options;
     public IWhatsAppBackend Backend => _backend;
     public ConnectionOrchestrator? Orchestrator => _orchestrator;
+    public CliFaultInjectingHttpClient FaultHttpClient => _httpClient;
     public bool IsConnected => Volatile.Read(ref _isConnected) != 0;
     public bool IsRunning => Volatile.Read(ref _isRunning) != 0;
     public int HistoryBatchesReceived => Volatile.Read(ref _historyBatches);
@@ -92,7 +93,9 @@ public sealed class CliRuntime : IAsyncDisposable
         }
 
         _transportFactory = transportFactory ?? new WebSocketTransportFactory();
-        _httpClient = httpClient ?? new WhatsAppHttpClient();
+        IHttpClient baseHttp = httpClient ?? new WhatsAppHttpClient();
+        _httpClient = baseHttp as CliFaultInjectingHttpClient
+            ?? new CliFaultInjectingHttpClient(baseHttp, options.FaultHistoryCdn, options.FaultCount);
         _orchestratorOverrides = orchestratorOverrides;
     }
 
@@ -320,10 +323,7 @@ public sealed class CliRuntime : IAsyncDisposable
             catch (OperationCanceledException) { }
         }
         _pumpCts.Dispose();
-        if (_httpClient is IDisposable dispHttp)
-        {
-            dispHttp.Dispose();
-        }
+        _httpClient.Dispose();
         await _backend.DisposeAsync().ConfigureAwait(false);
     }
 

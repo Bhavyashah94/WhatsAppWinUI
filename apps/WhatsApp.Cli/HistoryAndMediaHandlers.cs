@@ -87,8 +87,63 @@ internal static class HistoryAndMediaHandlers
 
         if (pos.Count < 1)
         {
-            await ctx.Err.WriteLineAsync("Usage: history <jid> [limit] [--before-ts <unixSec>]").ConfigureAwait(false);
+            await ctx.Err.WriteLineAsync("Usage: history <jid> [limit] [--before-ts <unixSec>] | history pending | history drain | history fault <off|transient|expired> [count]").ConfigureAwait(false);
             return new CommandResult(1);
+        }
+
+        string sub = pos[0].ToLowerInvariant();
+        if (sub == "pending")
+        {
+            IReadOnlyList<PendingHistorySyncRecord> rows = await ctx.Runtime.Backend.History
+                .GetPendingHistorySyncRecordsAsync(ct)
+                .ConfigureAwait(false);
+            await ctx.Out.WriteLineAsync($"Pending history syncs ({rows.Count}):").ConfigureAwait(false);
+            foreach (PendingHistorySyncRecord row in rows)
+            {
+                Message.Types.HistorySyncNotification? hsn = null;
+                try { hsn = Message.Types.HistorySyncNotification.Parser.ParseFrom(row.NotificationProtoBytes); } catch { }
+                string syncType = hsn?.HasSyncType == true ? hsn.SyncType.ToString() : "?";
+                string order = hsn?.HasChunkOrder == true ? hsn.ChunkOrder.ToString(CultureInfo.InvariantCulture) : "-";
+                string orig = hsn?.HasOriginalMessageId == true ? $" orig={hsn.OriginalMessageId}" : string.Empty;
+                string path = hsn?.HasDirectPath == true ? hsn.DirectPath : "<inline>";
+                await ctx.Out.WriteLineAsync(
+                    $"  {row.Id} | type={syncType} order={order} reupload_pending={(row.ReuploadPending ? 1 : 0)}{orig} | path={path}")
+                    .ConfigureAwait(false);
+            }
+            return new CommandResult(0);
+        }
+
+        if (sub == "drain")
+        {
+            HistorySyncCoordinator hs = ctx.Runtime.Orchestrator?.ActiveHistorySync
+                ?? throw new InvalidOperationException("Session is not connected (ActiveHistorySync unavailable).");
+            int recovered = await hs.DrainPendingAsync(ct).ConfigureAwait(false);
+            IReadOnlyList<PendingHistorySyncRecord> remaining = await ctx.Runtime.Backend.History
+                .GetPendingHistorySyncRecordsAsync(ct)
+                .ConfigureAwait(false);
+            await ctx.Out.WriteLineAsync($"Drained pending history syncs: recovered={recovered}, remaining={remaining.Count}.").ConfigureAwait(false);
+            return new CommandResult(0);
+        }
+
+        if (sub == "fault")
+        {
+            if (pos.Count < 2)
+            {
+                await ctx.Out.WriteLineAsync($"History CDN fault mode: {ctx.Runtime.FaultHttpClient.Mode} (maxPaths={ctx.Runtime.FaultHttpClient.MaxPaths}, faulted={ctx.Runtime.FaultHttpClient.FaultedPaths.Count})").ConfigureAwait(false);
+                return new CommandResult(0);
+            }
+
+            HistoryCdnFaultMode mode = pos[1].ToLowerInvariant() switch
+            {
+                "off" or "none" => HistoryCdnFaultMode.None,
+                "transient" => HistoryCdnFaultMode.Transient,
+                "expired" or "404" => HistoryCdnFaultMode.Expired,
+                _ => throw new ArgumentException($"Invalid fault mode '{pos[1]}' (expected off|transient|expired).")
+            };
+            int count = pos.Count >= 3 && int.TryParse(pos[2], out int parsedCount) && parsedCount > 0 ? parsedCount : 1;
+            ctx.Runtime.FaultHttpClient.Configure(mode, count);
+            await ctx.Out.WriteLineAsync($"History CDN fault configured: mode={mode}, maxPaths={count}.").ConfigureAwait(false);
+            return new CommandResult(0);
         }
 
         Jid chatJid = CliCommandHelpers.ParseTargetJid(pos[0]);
@@ -352,64 +407,54 @@ internal static class HistoryAndMediaHandlers
         switch (kind)
         {
             case "image":
-            {
-                Message imgWrap = StatusStanzas.BuildImageStatus(
-                    u.DirectPath, mime, u.FileSha256, u.FileEncSha256, u.MediaKey32, u.FileLength, nowSec, caption: caption);
-                imgWrap.ImageMessage.Url = u.Url;
-                if (hdrMeta?.Width is uint iw) imgWrap.ImageMessage.Width = iw;
-                if (hdrMeta?.Height is uint ih) imgWrap.ImageMessage.Height = ih;
-                return imgWrap;
-            }
+                return RichMessageBuilders.BuildImageMessage(
+                    u.Url,
+                    u.DirectPath,
+                    mime,
+                    u.FileSha256,
+                    u.FileEncSha256,
+                    u.MediaKey32,
+                    u.FileLength,
+                    nowSec,
+                    width: hdrMeta?.Width,
+                    height: hdrMeta?.Height,
+                    caption: caption);
 
             case "video":
-            {
-                var vid = new Message.Types.VideoMessage
-                {
-                    Url = u.Url,
-                    DirectPath = u.DirectPath,
-                    Mimetype = mime,
-                    FileSha256 = ByteString.CopyFrom(u.FileSha256),
-                    FileEncSha256 = ByteString.CopyFrom(u.FileEncSha256),
-                    MediaKey = ByteString.CopyFrom(u.MediaKey32),
-                    FileLength = u.FileLength,
-                    MediaKeyTimestamp = nowSec,
-                    Seconds = hdrMeta?.Seconds ?? 15,
-                    GifPlayback = isGif
-                };
-                if (hdrMeta?.Width is uint vw) vid.Width = vw;
-                if (hdrMeta?.Height is uint vh) vid.Height = vh;
-                if (u.StreamingSidecar is { Length: > 0 } sidecar)
-                {
-                    vid.StreamingSidecar = ByteString.CopyFrom(sidecar);
-                }
-                if (!string.IsNullOrEmpty(caption))
-                {
-                    vid.Caption = caption;
-                }
-                return new Message { VideoMessage = vid };
-            }
+                return RichMessageBuilders.BuildVideoMessage(
+                    u.Url,
+                    u.DirectPath,
+                    mime,
+                    u.FileSha256,
+                    u.FileEncSha256,
+                    u.MediaKey32,
+                    u.FileLength,
+                    nowSec,
+                    seconds: hdrMeta?.Seconds ?? 15,
+                    width: hdrMeta?.Width,
+                    height: hdrMeta?.Height,
+                    caption: caption,
+                    gifPlayback: isGif,
+                    streamingSidecar: u.StreamingSidecar);
 
             case "audio":
             case "ptt":
             {
-                var aud = new Message.Types.AudioMessage
-                {
-                    Url = u.Url,
-                    DirectPath = u.DirectPath,
-                    Mimetype = mime,
-                    FileSha256 = ByteString.CopyFrom(u.FileSha256),
-                    FileEncSha256 = ByteString.CopyFrom(u.FileEncSha256),
-                    MediaKey = ByteString.CopyFrom(u.MediaKey32),
-                    FileLength = u.FileLength,
-                    MediaKeyTimestamp = nowSec,
-                    Ptt = string.Equals(kind, "ptt", StringComparison.OrdinalIgnoreCase),
-                    Seconds = hdrMeta?.Seconds ?? 3
-                };
-                if (u.StreamingSidecar is { Length: > 0 } sidecar)
-                {
-                    aud.StreamingSidecar = ByteString.CopyFrom(sidecar);
-                }
-                return new Message { AudioMessage = aud };
+                bool isPtt = string.Equals(kind, "ptt", StringComparison.OrdinalIgnoreCase);
+                byte[]? waveform = isPtt ? RichMessageBuilders.NormalizePttWaveform([10, 35, 65, 80, 50, 25]) : null;
+                return RichMessageBuilders.BuildAudioMessage(
+                    u.Url,
+                    u.DirectPath,
+                    mime,
+                    u.FileSha256,
+                    u.FileEncSha256,
+                    u.MediaKey32,
+                    u.FileLength,
+                    nowSec,
+                    seconds: hdrMeta?.Seconds ?? 3,
+                    ptt: isPtt,
+                    streamingSidecar: u.StreamingSidecar,
+                    waveform: waveform);
             }
 
             case "sticker":
@@ -431,26 +476,18 @@ internal static class HistoryAndMediaHandlers
                 };
 
             default:
-            {
-                var doc = new Message.Types.DocumentMessage
-                {
-                    Url = u.Url,
-                    DirectPath = u.DirectPath,
-                    Mimetype = mime,
-                    Title = fileName,
-                    FileName = fileName,
-                    FileSha256 = ByteString.CopyFrom(u.FileSha256),
-                    FileEncSha256 = ByteString.CopyFrom(u.FileEncSha256),
-                    MediaKey = ByteString.CopyFrom(u.MediaKey32),
-                    FileLength = u.FileLength,
-                    MediaKeyTimestamp = nowSec
-                };
-                if (!string.IsNullOrEmpty(caption))
-                {
-                    doc.Caption = caption;
-                }
-                return new Message { DocumentMessage = doc };
-            }
+                return RichMessageBuilders.BuildDocumentMessage(
+                    u.Url,
+                    u.DirectPath,
+                    mime,
+                    fileName,
+                    u.FileSha256,
+                    u.FileEncSha256,
+                    u.MediaKey32,
+                    u.FileLength,
+                    nowSec,
+                    title: fileName,
+                    caption: caption);
         }
     }
 

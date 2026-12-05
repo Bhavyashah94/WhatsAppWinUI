@@ -13,6 +13,8 @@ public sealed record CliOptions
     public bool TraceStanzas { get; init; }
     public string? SingleCommand { get; init; }
     public Uri Endpoint { get; init; } = ConnectionOrchestratorOptions.DefaultChatWebSocketUri;
+    public HistoryCdnFaultMode FaultHistoryCdn { get; init; } = HistoryCdnFaultMode.None;
+    public int FaultCount { get; init; } = 1;
 
     public string ResolveDatabasePath()
     {
@@ -48,6 +50,8 @@ public sealed record CliOptions
         bool traceStanzas = false;
         string? singleCmd = null;
         Uri endpoint = ConnectionOrchestratorOptions.DefaultChatWebSocketUri;
+        HistoryCdnFaultMode faultMode = HistoryCdnFaultMode.None;
+        int faultCount = 1;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -90,6 +94,23 @@ public sealed record CliOptions
                     }
                     endpoint = parsed;
                     break;
+                case "--fault-history-cdn":
+                    string rawFault = RequireValue(args, ref i, "--fault-history-cdn");
+                    faultMode = rawFault.ToLowerInvariant() switch
+                    {
+                        "none" or "off" => HistoryCdnFaultMode.None,
+                        "transient" => HistoryCdnFaultMode.Transient,
+                        "expired" or "404" => HistoryCdnFaultMode.Expired,
+                        _ => throw new ArgumentException($"Invalid --fault-history-cdn '{rawFault}' (expected none|transient|expired).")
+                    };
+                    break;
+                case "--fault-count":
+                    string rawCount = RequireValue(args, ref i, "--fault-count");
+                    if (!int.TryParse(rawCount, out faultCount) || faultCount <= 0)
+                    {
+                        throw new ArgumentException($"Invalid --fault-count '{rawCount}'.");
+                    }
+                    break;
                 case "-h":
                 case "--help":
                     singleCmd = "help";
@@ -113,6 +134,8 @@ public sealed record CliOptions
             TraceStanzas = traceStanzas,
             SingleCommand = singleCmd,
             Endpoint = endpoint,
+            FaultHistoryCdn = faultMode,
+            FaultCount = faultCount,
         };
     }
 

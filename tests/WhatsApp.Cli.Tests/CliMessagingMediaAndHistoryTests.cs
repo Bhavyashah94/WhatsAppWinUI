@@ -606,4 +606,81 @@ public sealed class CliMessagingMediaAndHistoryTests
             }
         }
     }
+
+    [TestMethod]
+    public async Task CliHistoryFaultInjection_And_PendingHistoryInspectCommands_Work()
+    {
+        CliOptions parsed = CliOptions.Parse(["--fault-history-cdn", "expired", "--fault-count", "2"]);
+        Assert.AreEqual(HistoryCdnFaultMode.Expired, parsed.FaultHistoryCdn);
+        Assert.AreEqual(2, parsed.FaultCount);
+
+        var inner = new LoopbackHttpClient { NextDownloadBytes = [1, 2, 3] };
+        using var faultClient = new CliFaultInjectingHttpClient(inner, HistoryCdnFaultMode.Expired, maxPaths: 1);
+
+        // Non-history downloads never trip history fault injection.
+        byte[] imgBytes = await faultClient.GetBytesAsync(new Uri("https://mmg.whatsapp.net/v/img-1.enc?mms-type=image"));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, imgBytes);
+
+        // Expired mode injects HTTP 404 for all host attempts on the first distinct directPath.
+        var h404a = await Assert.ThrowsExceptionAsync<HttpRequestException>(() =>
+            faultClient.GetBytesAsync(new Uri("https://cdn1.whatsapp.net/v/hist-1.enc?mms-type=md-msg-hist")));
+        Assert.AreEqual(System.Net.HttpStatusCode.NotFound, h404a.StatusCode);
+        var h404b = await Assert.ThrowsExceptionAsync<HttpRequestException>(() =>
+            faultClient.GetBytesAsync(new Uri("https://cdn2.whatsapp.net/v/hist-1.enc?mms-type=md-msg-hist")));
+        Assert.AreEqual(System.Net.HttpStatusCode.NotFound, h404b.StatusCode);
+
+        // Distinct second path passes through once maxPaths=1 is reached.
+        byte[] secondHist = await faultClient.GetBytesAsync(new Uri("https://cdn1.whatsapp.net/v/hist-2.enc?mms-type=md-msg-hist"));
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, secondHist);
+
+        // Transient mode injects a network error (StatusCode == null).
+        faultClient.Configure(HistoryCdnFaultMode.Transient, maxPaths: 1);
+        var transientEx = await Assert.ThrowsExceptionAsync<HttpRequestException>(() =>
+            faultClient.GetBytesAsync(new Uri("https://cdn1.whatsapp.net/v/hist-3.enc?mms-type=md-msg-hist")));
+        Assert.IsNull(transientEx.StatusCode);
+
+        // CLI commands: history fault + history pending
+        string dbPath = Path.Combine(Path.GetTempPath(), $"wa_cli_hist_fault_{Guid.NewGuid():N}.db");
+        try
+        {
+            var outBuf = new StringWriter();
+            var errBuf = new StringWriter();
+            await using var rt = await CliRuntime.CreateAndInitializeAsync(
+                new CliOptions { DatabasePath = dbPath, QuietEvents = true },
+                httpClient: faultClient,
+                output: outBuf);
+
+            await rt.Backend.History.EnqueuePendingHistorySyncAsync(
+                "HS-PENDING-1",
+                Google.Protobuf.MessageExtensions.ToByteArray(new Message.Types.HistorySyncNotification
+                {
+                    SyncType = Message.Types.HistorySyncType.Recent,
+                    ChunkOrder = 2,
+                    DirectPath = "/v/hist-pending.enc"
+                }));
+            await rt.Backend.History.MarkPendingHistorySyncReuploadAsync("HS-PENDING-1");
+
+            var disp = new CommandDispatcher(rt, outBuf, errBuf);
+            Assert.AreEqual(0, (await disp.ExecuteAsync("history fault off")).ExitCode, errBuf.ToString());
+            Assert.AreEqual(HistoryCdnFaultMode.None, faultClient.Mode);
+
+            Assert.AreEqual(0, (await disp.ExecuteAsync("history pending")).ExitCode, errBuf.ToString());
+            string printed = outBuf.ToString();
+            StringAssert.Contains(printed, "Pending history syncs (1):");
+            StringAssert.Contains(printed, "HS-PENDING-1");
+            StringAssert.Contains(printed, "reupload_pending=1");
+            StringAssert.Contains(printed, "/v/hist-pending.enc");
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            foreach (string sfx in new[] { "", "-wal", "-shm" })
+            {
+                if (File.Exists(dbPath + sfx))
+                {
+                    try { File.Delete(dbPath + sfx); } catch { }
+                }
+            }
+        }
+    }
 }

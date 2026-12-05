@@ -132,7 +132,7 @@ public sealed class CommandDispatcher
 
             History, Search, PDO & Media:
               chats list [limit] [--archived|--active] [--offset N]
-              history <jid> [limit] [--before-ts <unixSec>]
+              history <jid> [limit] [--before-ts <unixSec>] | history <pending|drain|fault [off|transient|expired [N]]>
               search <query...> [--chat <jid>] [--limit 25]
               pdo <chatJid> [count] | pdo placeholder <chatJid> <msgId>
               media download <msgId> <outFile> | media reupload <msgId>
@@ -280,6 +280,7 @@ public sealed class CommandDispatcher
                 ?? throw new InvalidOperationException("PairingHandler is not active.");
             string code = await pairing.RequestPairCodeAsync(new PairCodeOptions { PhoneNumber = phone }, ct).ConfigureAwait(false);
             await _out.WriteLineAsync($"Enter this 8-character pairing code on your phone: {code}").ConfigureAwait(false);
+            await _out.FlushAsync().ConfigureAwait(false);
 
             _ = await pairedTask.ConfigureAwait(false);
             ConnectedEvent conn = await connectedTask.ConfigureAwait(false);
