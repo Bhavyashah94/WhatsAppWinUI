@@ -1,0 +1,561 @@
+<UserControl
+    x:Class="WhatsApp.Desktop.Views.ConversationView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:WhatsApp.Desktop.Views">
+
+    <UserControl.Resources>
+        <DataTemplate x:Key="DateDividerTemplate" x:DataType="local:TimelineDateRow">
+            <Grid Padding="0,10,0,6" HorizontalAlignment="Stretch">
+                <Border
+                    HorizontalAlignment="Center"
+                    Padding="12,5"
+                    CornerRadius="8"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                    <TextBlock
+                        Text="{x:Bind Label}"
+                        FontSize="12"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="UnreadDividerTemplate" x:DataType="local:TimelineUnreadRow">
+            <Grid
+                Margin="0,8"
+                Padding="16,6"
+                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                HorizontalAlignment="Stretch">
+                <Border
+                    HorizontalAlignment="Center"
+                    Padding="14,4"
+                    CornerRadius="12"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                    <TextBlock
+                        Text="{x:Bind Label}"
+                        FontSize="12"
+                        FontWeight="SemiBold"
+                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="SystemMessageTemplate" x:DataType="local:TimelineSystemRow">
+            <Grid Padding="24,6" HorizontalAlignment="Stretch">
+                <Border
+                    HorizontalAlignment="Center"
+                    MaxWidth="480"
+                    Padding="12,6"
+                    CornerRadius="8"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                    <TextBlock
+                        Text="{x:Bind Text}"
+                        FontSize="12"
+                        TextWrapping="Wrap"
+                        TextAlignment="Center"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </Border>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="IncomingBubbleTemplate" x:DataType="local:TimelineBubbleRow">
+            <Grid Margin="{x:Bind OuterMargin}" Padding="16,0,64,0" HorizontalAlignment="Stretch">
+                <Border
+                    HorizontalAlignment="Left"
+                    MaxWidth="520"
+                    Padding="10,7,10,6"
+                    CornerRadius="{x:Bind BubbleCornerRadius}"
+                    Background="{x:Bind BubbleBrush}"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    RightTapped="Bubble_RightTapped">
+                    <StackPanel Spacing="4">
+                        <TextBlock
+                            Text="{x:Bind AuthorName}"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{x:Bind AuthorBrush}"
+                            Visibility="{x:Bind AuthorVisibility}"
+                            TextTrimming="CharacterEllipsis"
+                            MaxLines="1" />
+
+                        <Border
+                            Padding="8,5"
+                            CornerRadius="6"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                            BorderThickness="3,0,0,0"
+                            BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                            Visibility="{x:Bind QuotedVisibility}"
+                            Tapped="QuotedBubble_Tapped">
+                            <StackPanel Spacing="1">
+                                <TextBlock
+                                    Text="{x:Bind QuotedSenderName}"
+                                    FontSize="11.5"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                    Visibility="{x:Bind QuotedSenderVisibility}"
+                                    TextTrimming="CharacterEllipsis"
+                                    MaxLines="1" />
+                                <TextBlock
+                                    Text="{x:Bind QuotedPreviewText}"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    TextTrimming="CharacterEllipsis"
+                                    MaxLines="2" />
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock
+                            Text="{x:Bind BodyText}"
+                            FontSize="14"
+                            FontStyle="{x:Bind BodyFontStyle}"
+                            TextWrapping="Wrap"
+                            IsTextSelectionEnabled="True"
+                            Foreground="{x:Bind BodyBrush}" />
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <ItemsControl
+                                Grid.Column="0"
+                                ItemsSource="{x:Bind Reactions}"
+                                Visibility="{x:Bind ReactionsVisibility}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Orientation="Horizontal" Spacing="4" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="local:TimelineReactionChip">
+                                        <Border
+                                            Padding="6,2"
+                                            CornerRadius="10"
+                                            Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                            BorderThickness="1"
+                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                            <TextBlock Text="{x:Bind Label}" FontSize="11.5" />
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <StackPanel
+                                Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="4"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Bottom">
+                                <FontIcon
+                                    Glyph="&#xE735;"
+                                    FontSize="10"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="{x:Bind StarVisibility}" />
+                                <TextBlock
+                                    Text="Edited"
+                                    FontSize="11"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="{x:Bind EditedVisibility}" />
+                                <TextBlock
+                                    Text="{x:Bind TimestampText}"
+                                    FontSize="11"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </DataTemplate>
+
+        <DataTemplate x:Key="OutgoingBubbleTemplate" x:DataType="local:TimelineBubbleRow">
+            <Grid Margin="{x:Bind OuterMargin}" Padding="64,0,16,0" HorizontalAlignment="Stretch">
+                <Border
+                    HorizontalAlignment="Right"
+                    MaxWidth="520"
+                    Padding="10,7,10,6"
+                    CornerRadius="{x:Bind BubbleCornerRadius}"
+                    Background="{x:Bind BubbleBrush}"
+                    RightTapped="Bubble_RightTapped">
+                    <StackPanel Spacing="4">
+                        <Border
+                            Padding="8,5"
+                            CornerRadius="6"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                            BorderThickness="3,0,0,0"
+                            BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                            Visibility="{x:Bind QuotedVisibility}"
+                            Tapped="QuotedBubble_Tapped">
+                            <StackPanel Spacing="1">
+                                <TextBlock
+                                    Text="{x:Bind QuotedSenderName}"
+                                    FontSize="11.5"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                    Visibility="{x:Bind QuotedSenderVisibility}"
+                                    TextTrimming="CharacterEllipsis"
+                                    MaxLines="1" />
+                                <TextBlock
+                                    Text="{x:Bind QuotedPreviewText}"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    TextTrimming="CharacterEllipsis"
+                                    MaxLines="2" />
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock
+                            Text="{x:Bind BodyText}"
+                            FontSize="14"
+                            FontStyle="{x:Bind BodyFontStyle}"
+                            TextWrapping="Wrap"
+                            IsTextSelectionEnabled="True"
+                            Foreground="{x:Bind BodyBrush}" />
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <ItemsControl
+                                Grid.Column="0"
+                                ItemsSource="{x:Bind Reactions}"
+                                Visibility="{x:Bind ReactionsVisibility}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Orientation="Horizontal" Spacing="4" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="local:TimelineReactionChip">
+                                        <Border
+                                            Padding="6,2"
+                                            CornerRadius="10"
+                                            Background="{ThemeResource LayerFillColorDefaultBrush}"
+                                            BorderThickness="1"
+                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                            <TextBlock Text="{x:Bind Label}" FontSize="11.5" />
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <StackPanel
+                                Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="4"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Bottom">
+                                <FontIcon
+                                    Glyph="&#xE735;"
+                                    FontSize="10"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="{x:Bind StarVisibility}" />
+                                <TextBlock
+                                    Text="Edited"
+                                    FontSize="11"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="{x:Bind EditedVisibility}" />
+                                <TextBlock
+                                    Text="{x:Bind TimestampText}"
+                                    FontSize="11"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <FontIcon
+                                    Glyph="&#xE823;"
+                                    FontSize="11"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="{x:Bind PendingVisibility}" />
+                                <FontIcon
+                                    Glyph="&#xE73E;"
+                                    FontSize="12"
+                                    Foreground="{x:Bind TickBrush}"
+                                    Visibility="{x:Bind SingleTickVisibility}" />
+                                <Grid Visibility="{x:Bind DoubleTickVisibility}" Width="17" Height="13">
+                                    <FontIcon
+                                        Glyph="&#xE73E;"
+                                        FontSize="12"
+                                        Foreground="{x:Bind TickBrush}"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Center" />
+                                    <FontIcon
+                                        Glyph="&#xE73E;"
+                                        FontSize="12"
+                                        Margin="5,0,0,0"
+                                        Foreground="{x:Bind TickBrush}"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Center" />
+                                </Grid>
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </DataTemplate>
+
+        <local:ConversationTimelineTemplateSelector
+            x:Key="TimelineTemplateSelector"
+            DateTemplate="{StaticResource DateDividerTemplate}"
+            UnreadTemplate="{StaticResource UnreadDividerTemplate}"
+            SystemTemplate="{StaticResource SystemMessageTemplate}"
+            IncomingTemplate="{StaticResource IncomingBubbleTemplate}"
+            OutgoingTemplate="{StaticResource OutgoingBubbleTemplate}" />
+    </UserControl.Resources>
+
+    <Grid Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Border
+            x:Name="SearchInChatBar"
+            Grid.Row="0"
+            Visibility="Collapsed"
+            Padding="12,8"
+            BorderThickness="0,0,0,1"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            Background="{ThemeResource LayerFillColorDefaultBrush}">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <TextBox
+                    x:Name="ChatSearchBox"
+                    Grid.Column="0"
+                    PlaceholderText="Search messages in this chat"
+                    TextChanged="ChatSearchBox_TextChanged"
+                    PreviewKeyDown="ChatSearchBox_PreviewKeyDown" />
+
+                <TextBlock
+                    x:Name="ChatSearchStatusText"
+                    Grid.Column="1"
+                    FontSize="12"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    VerticalAlignment="Center" />
+
+                <Button
+                    x:Name="ChatSearchPrevButton"
+                    Grid.Column="2"
+                    Click="ChatSearchPrevButton_Click"
+                    IsEnabled="False"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Padding="6"
+                    ToolTipService.ToolTip="Previous match">
+                    <FontIcon Glyph="&#xE70E;" FontSize="12" />
+                </Button>
+
+                <Button
+                    x:Name="ChatSearchNextButton"
+                    Grid.Column="3"
+                    Click="ChatSearchNextButton_Click"
+                    IsEnabled="False"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Padding="6"
+                    ToolTipService.ToolTip="Next match">
+                    <FontIcon Glyph="&#xE70D;" FontSize="12" />
+                </Button>
+
+                <Button
+                    Grid.Column="4"
+                    Click="CloseChatSearchButton_Click"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Padding="6"
+                    ToolTipService.ToolTip="Close search">
+                    <FontIcon Glyph="&#xE711;" FontSize="12" />
+                </Button>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="1">
+            <ListView
+                x:Name="MessagesListView"
+                ItemTemplateSelector="{StaticResource TimelineTemplateSelector}"
+                SelectionMode="None"
+                IsItemClickEnabled="False"
+                Padding="0,8,0,12"
+                Loaded="MessagesListView_Loaded"
+                ShowsScrollingPlaceholders="False"
+                ScrollViewer.VerticalScrollBarVisibility="Auto">
+                <ListView.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <ItemsStackPanel ItemsUpdatingScrollMode="KeepLastItemInView" CacheLength="2.0" />
+                    </ItemsPanelTemplate>
+                </ListView.ItemsPanel>
+                <ListView.ItemContainerTransitions>
+                    <TransitionCollection />
+                </ListView.ItemContainerTransitions>
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0" />
+                        <Setter Property="MinHeight" Value="0" />
+                        <Setter Property="IsTabStop" Value="False" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+            </ListView>
+
+            <Button
+                x:Name="ScrollToBottomButton"
+                Visibility="Collapsed"
+                Click="ScrollToBottomButton_Click"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Bottom"
+                Margin="0,0,20,14"
+                Width="40"
+                Height="40"
+                Padding="0"
+                CornerRadius="20"
+                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                ToolTipService.ToolTip="Scroll to bottom">
+                <Grid>
+                    <FontIcon Glyph="&#xE70D;" FontSize="14" />
+                    <InfoBadge
+                        x:Name="ScrolledUnreadBadge"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Top"
+                        Margin="0,-6,-6,0" />
+                </Grid>
+            </Button>
+
+            <ProgressRing
+                x:Name="LoadingRing"
+                IsActive="False"
+                Visibility="Collapsed"
+                Width="32"
+                Height="32"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center" />
+
+            <StackPanel
+                x:Name="EmptyConversationPanel"
+                Visibility="Collapsed"
+                Spacing="6"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Padding="24">
+                <TextBlock
+                    Text="No messages yet"
+                    FontSize="14"
+                    FontWeight="SemiBold"
+                    HorizontalAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center" Opacity="0.8">
+                    <FontIcon Glyph="&#xE72E;" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock
+                        Text="Messages are end-to-end encrypted"
+                        FontSize="12"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+            </StackPanel>
+        </Grid>
+
+        <Border
+            Grid.Row="2"
+            Padding="12,8"
+            BorderThickness="0,1,0,0"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            Background="{ThemeResource LayerFillColorDefaultBrush}">
+            <StackPanel Spacing="6">
+                <InfoBar
+                    x:Name="SendErrorBar"
+                    Severity="Error"
+                    IsOpen="False"
+                    IsClosable="True" />
+
+                <Border
+                    x:Name="ReplyBanner"
+                    Visibility="Collapsed"
+                    Padding="10,6"
+                    CornerRadius="6"
+                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                    BorderThickness="3,0,0,0"
+                    BorderBrush="{ThemeResource AccentFillColorDefaultBrush}">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="1">
+                            <TextBlock
+                                x:Name="ReplySenderText"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                TextTrimming="CharacterEllipsis"
+                                MaxLines="1" />
+                            <TextBlock
+                                x:Name="ReplyPreviewText"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextTrimming="CharacterEllipsis"
+                                MaxLines="1" />
+                        </StackPanel>
+                        <Button
+                            Grid.Column="1"
+                            Click="CancelReplyButton_Click"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="6"
+                            VerticalAlignment="Center"
+                            ToolTipService.ToolTip="Cancel reply">
+                            <FontIcon Glyph="&#xE711;" FontSize="12" />
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox
+                        x:Name="ComposerTextBox"
+                        Grid.Column="0"
+                        PlaceholderText="Type a message"
+                        AcceptsReturn="True"
+                        TextWrapping="Wrap"
+                        MaxHeight="140"
+                        CornerRadius="8"
+                        PreviewKeyDown="ComposerTextBox_PreviewKeyDown"
+                        TextChanged="ComposerTextBox_TextChanged" />
+
+                    <Button
+                        x:Name="SendButton"
+                        Grid.Column="1"
+                        Click="SendButton_Click"
+                        IsEnabled="False"
+                        Style="{StaticResource AccentButtonStyle}"
+                        Padding="12,8"
+                        CornerRadius="8"
+                        VerticalAlignment="Bottom"
+                        ToolTipService.ToolTip="Send">
+                        <FontIcon Glyph="&#xE724;" FontSize="15" />
+                    </Button>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>
