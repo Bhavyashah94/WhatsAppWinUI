@@ -5,7 +5,7 @@ namespace WhatsApp.Api;
 
 /// <summary>
 /// Runtime client for AppState-backed account preferences (<c>setting_disableLinkPreviews</c>,
-/// <c>setting_unarchiveChats</c>, and <c>setting_channels_personalised_recommendation</c>).
+/// <c>setting_unarchiveChats</c>, and <c>setting_channels_personalised_recommendation_optout</c>).
 /// </summary>
 public sealed class AppStateSettingsClient
 {

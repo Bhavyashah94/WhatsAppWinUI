@@ -223,9 +223,114 @@ public sealed class OneToOneCallMediaOrchestrationTests
         CollectionAssert.AreEqual(voiceBytes, gotAudio.EncodedPayload);
 
         // 5) End calls cleanly
+        await aliceCall.SetMutedAsync(callId, true);
+        Assert.IsTrue(aliceSession.Engine.Muted);
+        _ = await aliceWire.ReadClientNodeAsync(); // mute_v2
+
         await aliceCall.EndCallAsync(callId);
         await bobCall.EndCallAsync(callId);
         Assert.IsFalse(aliceCall.TryGetCall(callId, out _));
         Assert.IsFalse(bobCall.TryGetCall(callId, out _));
+    }
+
+    [TestMethod]
+    public async Task EndCallAsync_RecordsCallLogWithCanonicalIsIncomingAndParticipants()
+    {
+        var time = new FakeTimeProvider();
+        await using var aliceDb = new SqliteBackend(":memory:");
+        DeviceCredentials aliceCreds = await aliceDb.Device.LoadOrCreateAsync();
+        aliceCreds.Pn = Jid.PnDevice("15550000001", 0);
+        aliceCreds.Lid = Jid.LidDevice("100000000000001", 0);
+        await aliceDb.Device.SaveAsync(aliceCreds);
+
+        byte[] syncKeyId = [1, 2, 3, 4];
+        byte[] syncKeyData = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        await aliceDb.AppSync.SaveSyncKeyAsync(syncKeyId, syncKeyData);
+        WhatsApp.Protocol.AppState.ExpandedAppStateKeys keys = WhatsApp.Protocol.AppState.AppStateKeys.Expand(syncKeyData);
+
+        Whatsapp.SyncActionValue? capturedAction = null;
+        await using var syncd = new SyncdCoordinator(
+            aliceDb,
+            new DummyHttp(),
+            (iq, _ct) =>
+            {
+                Node col = iq.GetChild("sync")!.GetChild("collection")!;
+                Node? patchNode = col.GetChild("patch");
+                if (patchNode?.Content is NodeContent.BytesContent bc)
+                {
+                    var patch = Whatsapp.SyncdPatch.Parser.ParseFrom(bc.Bytes);
+                    foreach (Whatsapp.SyncdMutation m in patch.Mutations)
+                    {
+                        (WhatsApp.Protocol.AppState.DecodedAppStateMutation decoded, _) = WhatsApp.Protocol.AppState.AppStateMutationCodec.DecodeRecord(
+                            m.Operation,
+                            m.Record,
+                            keys,
+                            syncKeyId,
+                            validateMacs: false);
+                        capturedAction = decoded.ActionValue;
+                    }
+                }
+                return ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = iq.GetAttr("id") ?? "1", ["type"] = "result" }, new[]
+                {
+                    new Node("sync", new[]
+                    {
+                        new Node("collection", new Dictionary<string, NodeValue> { ["name"] = col.GetAttr("name")!, ["version"] = "1" })
+                    })
+                }));
+            });
+
+        await using var wire = new LocalWirePair();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        var signaling = new CallSignalingClient(wire.Socket, aliceCreds, e => events.Writer.WriteAsync(e), syncd, time);
+        var cache = new LidPnCache();
+        var udp = new LoopbackUdpSocket();
+        await using var callClient = new CallClient(
+            signaling,
+            new UsyncClient(wire.Iq, aliceDb, cache),
+            new PreKeyFetchClient(wire.Iq, aliceDb, cache, aliceCreds),
+            aliceDb,
+            cache,
+            aliceCreds,
+            e => events.Writer.WriteAsync(e),
+            () => udp,
+            time);
+
+        byte[] hbh = Enumerable.Range(1, 30).Select(i => (byte)i).ToArray();
+        RelayData relay = RelayParser.ParseRelayData(new Node("relay", new[]
+        {
+            new Node("key", Encoding.UTF8.GetBytes(Convert.ToBase64String(new byte[16]))),
+            new Node("hbh_key", Encoding.UTF8.GetBytes(Convert.ToBase64String(hbh))),
+            new Node("token", new Dictionary<string, NodeValue> { ["id"] = "0" }, new byte[] { 1, 2, 3 }),
+            new Node("te2", new Dictionary<string, NodeValue> { ["relay_id"] = "1", ["token_id"] = "0", ["auth_token_id"] = "0" }, new byte[] { 127, 0, 0, 1, 0x0D, 0x96 })
+        }))!;
+
+        Jid bobJid = Jid.Pn("15550000002");
+        _ = await callClient.StartMediaSessionAsync(
+            "CALL-LOG-1",
+            bobJid,
+            aliceCreds.Lid.Value.ToNonAd(),
+            CallCrypto.GenerateCallKey(),
+            relay,
+            video: false,
+            forceRelayOnly: true);
+
+        await callClient.EndCallAsync("CALL-LOG-1", durationSeconds: 42);
+        Node term = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("terminate", term.GetChild("terminate")!.Tag);
+
+        Assert.IsNotNull(capturedAction?.CallLogAction?.CallLogRecord);
+        Whatsapp.CallLogRecord rec = capturedAction!.CallLogAction.CallLogRecord;
+        Assert.IsFalse(rec.IsIncoming);
+        Assert.AreEqual(42, rec.Duration);
+        Assert.AreEqual(1, rec.Participants.Count);
+        Assert.AreEqual(bobJid.ToNonAdString(), rec.Participants[0].UserJid);
+    }
+
+    private sealed class DummyHttp : IHttpClient
+    {
+        public Task<byte[]> GetBytesAsync(Uri url, long maxBytes = 64 * 1024 * 1024, CancellationToken ct = default) =>
+            Task.FromResult(Array.Empty<byte>());
+        public Task<byte[]> PostBytesAsync(Uri url, ReadOnlyMemory<byte> body, string contentType = "application/octet-stream", CancellationToken ct = default) =>
+            Task.FromResult(Array.Empty<byte>());
     }
 }

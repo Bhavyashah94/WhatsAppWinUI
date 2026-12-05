@@ -17,6 +17,7 @@ public sealed class WhatsAppApiClient : IAsyncDisposable
 
     private NoiseSessionSocket? _activeSession;
     private long _generation;
+    private int _disposed;
 
     public WhatsAppApiClient(
         IWhatsAppBackend backend,
@@ -44,10 +45,13 @@ public sealed class WhatsAppApiClient : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentNullException.ThrowIfNull(credentials);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         await _sessionLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             if (_activeSession is { } previous)
             {
                 _activeSession = null;
@@ -86,7 +90,13 @@ public sealed class WhatsAppApiClient : IAsyncDisposable
     /// Disconnects the current active session, or if <paramref name="expectedGeneration"/> is provided,
     /// acts only when the active session matches that generation (ignoring stale reconnect/disconnect callbacks).
     /// </summary>
-    public async Task<bool> DisconnectSessionAsync(long? expectedGeneration = null)
+    public Task<bool> DisconnectSessionAsync(long? expectedGeneration = null)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        return DisconnectSessionCoreAsync(expectedGeneration);
+    }
+
+    private async Task<bool> DisconnectSessionCoreAsync(long? expectedGeneration)
     {
         await _sessionLock.WaitAsync().ConfigureAwait(false);
         try
@@ -114,7 +124,12 @@ public sealed class WhatsAppApiClient : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await DisconnectSessionAsync().ConfigureAwait(false);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await DisconnectSessionCoreAsync(expectedGeneration: null).ConfigureAwait(false);
         _sessionLock.Dispose();
         _events.Writer.TryComplete();
         await _backend.DisposeAsync().ConfigureAwait(false);

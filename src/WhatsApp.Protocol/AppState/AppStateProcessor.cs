@@ -46,7 +46,8 @@ public static class AppStateProcessor
         AppStateCollectionState initialState,
         Func<byte[], ExpandedAppStateKeys> getKeys,
         string collectionName,
-        bool validateMacs = true)
+        bool validateMacs = true,
+        bool allowSnapshotMacMismatch = false)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(initialState);
@@ -70,7 +71,7 @@ public static class AppStateProcessor
 
         if (validateMacs)
         {
-            if (!snapshot.HasMac || snapshot.KeyId is not { HasId: true } || snapshot.KeyId.Id.Length == 0)
+            if (!snapshot.HasMac || snapshot.Mac.Length == 0 || snapshot.KeyId is not { HasId: true } || snapshot.KeyId.Id.Length == 0)
             {
                 throw new AppStateException(
                     AppStateErrorKind.SnapshotMacMissing,
@@ -84,7 +85,7 @@ public static class AppStateProcessor
                 collectionName,
                 snapKeys.SnapshotMacKey);
 
-            if (!CryptographicOperations.FixedTimeEquals(computed, snapshot.Mac.Span))
+            if (!CryptographicOperations.FixedTimeEquals(computed, snapshot.Mac.Span) && !allowSnapshotMacMismatch)
             {
                 throw new AppStateException(
                     AppStateErrorKind.SnapshotMacMismatch,
@@ -135,6 +136,15 @@ public static class AppStateProcessor
         ArgumentNullException.ThrowIfNull(getKeys);
         ArgumentNullException.ThrowIfNull(getPrevValueMac);
         ArgumentException.ThrowIfNullOrEmpty(collectionName);
+
+        if (patch.ExitCode is not null)
+        {
+            ulong code = patch.ExitCode.HasCode ? patch.ExitCode.Code : 0UL;
+            string text = patch.ExitCode.HasText ? patch.ExitCode.Text : string.Empty;
+            throw new AppStateException(
+                AppStateErrorKind.TerminalPatch,
+                $"Received terminal patch for '{collectionName}' with exit code {code}: {text}");
+        }
 
         AppStateCollectionState state = initialState.Clone();
         if (state.Hash.Length != LtHash.HashSizeBytes)
@@ -222,9 +232,9 @@ public static class AppStateProcessor
                     state.MacMismatchFatal = true;
                 }
             }
-
-            DetectDuplicateIndexInPatch(patch.Mutations);
         }
+
+        DetectDuplicateIndexInPatch(patch.Mutations);
 
         var mutations = new List<DecodedAppStateMutation>(patch.Mutations.Count);
         var addedMacs = new List<AppStateMutationMacs>();

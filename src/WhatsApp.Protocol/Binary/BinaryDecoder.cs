@@ -57,10 +57,24 @@ public class BinaryDecoder
 
     public ReadOnlyMemory<byte> ReadBytes(int length)
     {
+        if (length < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(length), "Length cannot be negative.");
+        }
         CheckEos(length);
         var mem = _data.Slice(_position, length);
         _position += length;
         return mem;
+    }
+
+    private int ReadLength32()
+    {
+        uint len = ReadU32Be();
+        if (len > int.MaxValue)
+        {
+            throw new EndOfStreamException($"Unexpected end of stream. Expected {len} bytes, but only {BytesLeft} remain.");
+        }
+        return (int)len;
     }
 
     public string ReadString(int length)
@@ -156,7 +170,7 @@ public class BinaryDecoder
             case Constants.Binary20:
                 return ReadString((int)ReadU20Be());
             case Constants.Binary32:
-                return ReadString((int)ReadU32Be());
+                return ReadString(ReadLength32());
             case Constants.JidPair:
                 return ReadJidPair().ToString();
             case Constants.AdJid:
@@ -192,26 +206,28 @@ public class BinaryDecoder
             byte b = packedData[i];
             byte high = (byte)((b >> 4) & 0x0F);
             byte low = (byte)(b & 0x0F);
+            bool includeLow = !(isHalfByte && i == packedData.Length - 1);
 
             if (tag == Constants.Hex8)
             {
                 sb.Append(UnpackHex(high));
-                sb.Append(UnpackHex(low));
+                if (includeLow)
+                {
+                    sb.Append(UnpackHex(low));
+                }
             }
             else if (tag == Constants.Nibble8)
             {
                 sb.Append(UnpackNibble(high));
-                sb.Append(UnpackNibble(low));
+                if (includeLow)
+                {
+                    sb.Append(UnpackNibble(low));
+                }
             }
             else
             {
                 throw new FormatException($"Invalid packed tag: {tag}");
             }
-        }
-
-        if (isHalfByte && sb.Length > 0)
-        {
-            sb.Length--;
         }
 
         return sb.ToString();
@@ -270,7 +286,7 @@ public class BinaryDecoder
             case Constants.Binary20:
                 return new NodeContent.BytesContent(ReadBytes((int)ReadU20Be()).ToArray());
             case Constants.Binary32:
-                return new NodeContent.BytesContent(ReadBytes((int)ReadU32Be()).ToArray());
+                return new NodeContent.BytesContent(ReadBytes(ReadLength32()).ToArray());
             default:
                 string? s = ReadValueAsStringFromTag(tag);
                 return s != null ? new NodeContent.StringContent(s) : null;

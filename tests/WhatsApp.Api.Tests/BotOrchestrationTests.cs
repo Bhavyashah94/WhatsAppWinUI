@@ -379,7 +379,7 @@ public sealed class BotOrchestrationTests
         await botBackend.Device.SaveAsync(botCreds);
         GeneratedPreKey botOtk = PreKeyManager.GeneratePreKeys(1, 1)[0];
 
-        Jid groupJid = Jid.Parse("120363424906033083@g.us");
+        Jid groupJid = Jid.Parse("120363000000000001@g.us");
         await aliceBackend.Protocol.SaveDeviceListAsync(aliceCreds.Lid.Value.ToNonAdString(), [1u]);
 
         var lidPn = new LidPnCache();

@@ -1058,4 +1058,139 @@ public class BinaryCodecTests
     {
         Assert.ThrowsException<InvalidDataException>(() => BinaryPacker.Unpack(Array.Empty<byte>()));
     }
+
+    [TestMethod]
+    public void TestReadPackedOddLengthIgnoresPaddingLowNibble()
+    {
+        // High nibble 1 ('1'), low nibble 12 (non-0xF padding when isHalfByte is set)
+        byte[] packedData = [0x81, 0x1C];
+        var decoder = new BinaryDecoder(packedData);
+        Assert.AreEqual("1", decoder.ReadPacked(Constants.Nibble8));
+        Assert.IsTrue(decoder.IsFinished);
+    }
+
+    [TestMethod]
+    public void TestBinary32OverIntMaxThrowsEndOfStream()
+    {
+        byte[] stringData = [Constants.Binary32, 0x80, 0x00, 0x00, 0x01];
+        Assert.ThrowsException<EndOfStreamException>(() => new BinaryDecoder(stringData).ReadValueAsString());
+
+        byte[] contentData = [Constants.List8, 2, 19, Constants.Binary32, 0x80, 0x00, 0x00, 0x01];
+        Assert.ThrowsException<EndOfStreamException>(() => new BinaryDecoder(contentData).ReadNode());
+    }
+
+    [TestMethod]
+    public void TestFbJidEncodingMatchesCanonicalAndRoundTrips()
+    {
+        var jidWithDevice = new Jid("123456789", Server.Messenger, 0, 300);
+        var enc = new BinaryEncoder();
+        enc.WriteJid(jidWithDevice);
+        byte[] bytes = enc.ToArray();
+        Assert.AreEqual(Constants.FbJid, bytes[0]);
+
+        var encStr = new BinaryEncoder();
+        encStr.WriteString("123456789:300@msgr");
+        CollectionAssert.AreEqual(bytes, encStr.ToArray());
+
+        var decoded = new BinaryDecoder(bytes).ReadValueAsString();
+        Assert.AreEqual("123456789:300@msgr", decoded);
+
+        var jidNoDevice = new Jid("123456789", Server.Messenger);
+        var encNoDev = new BinaryEncoder();
+        encNoDev.WriteJid(jidNoDevice);
+        byte[] bytesNoDev = encNoDev.ToArray();
+        Assert.AreEqual(Constants.FbJid, bytesNoDev[0]);
+
+        var encStrNoDev = new BinaryEncoder();
+        encStrNoDev.WriteString("123456789@msgr");
+        CollectionAssert.AreEqual(bytesNoDev, encStrNoDev.ToArray());
+
+        Assert.AreEqual("123456789@msgr", new BinaryDecoder(bytesNoDev).ReadValueAsString());
+    }
+
+    [TestMethod]
+    public void TestStringJidWithZeroDeviceEncodesAsJidPair()
+    {
+        var encStr = new BinaryEncoder();
+        encStr.WriteString("551199887766:0@s.whatsapp.net");
+        byte[] bufStr = encStr.ToArray();
+
+        var encJid = new BinaryEncoder();
+        encJid.WriteJid(Jid.Parse("551199887766:0@s.whatsapp.net"));
+        byte[] bufJid = encJid.ToArray();
+
+        Assert.AreEqual(Constants.JidPair, bufStr[0]);
+        CollectionAssert.AreEqual(bufJid, bufStr);
+    }
+
+    [TestMethod]
+    public void TestJidToNonAdMapsHostedAndPreservesInteropIntegrator()
+    {
+        var hosted = Jid.Parse("5511999887766:99@hosted");
+        Assert.AreEqual(Jid.Pn("5511999887766"), hosted.ToNonAd());
+        Assert.AreEqual("5511999887766@s.whatsapp.net", hosted.ToNonAdString());
+
+        var hostedLid = Jid.Parse("100000012345678:99@hosted.lid");
+        Assert.AreEqual(Jid.Lid("100000012345678"), hostedLid.ToNonAd());
+        Assert.AreEqual("100000012345678@lid", hostedLid.ToNonAdString());
+
+        var interop = Jid.Parse("123-456789:1@interop");
+        Assert.AreEqual(new Jid("456789", Server.Interop, 0, 0, 123), interop.ToNonAd());
+        Assert.AreEqual("123-456789@interop", interop.ToNonAdString());
+
+        var serverOnly = Jid.Parse("s.whatsapp.net");
+        Assert.AreEqual("s.whatsapp.net", serverOnly.ToNonAdString());
+    }
+
+    [TestMethod]
+    public void TestJidInteropParseAndToStringRoundTrip()
+    {
+        var jid = Jid.Parse("7-5511987650001:0@interop");
+        Assert.AreEqual(Server.Interop, jid.Server);
+        Assert.AreEqual((ushort)7, jid.Integrator);
+        Assert.AreEqual("5511987650001", jid.User);
+        Assert.AreEqual((ushort)0, jid.Device);
+        Assert.AreEqual("7-5511987650001@interop", jid.ToString());
+
+        var jidWithDev = new Jid("5511987650001", Server.Interop, 0, 2, 7);
+        Assert.AreEqual("7-5511987650001:2@interop", jidWithDev.ToString());
+        Assert.AreEqual(jidWithDev, Jid.Parse(jidWithDev.ToString()));
+    }
+
+    [TestMethod]
+    public void TestJidTryParseRejectsEmptyUserPart()
+    {
+        Assert.IsFalse(Jid.TryParse("@s.whatsapp.net", out _));
+        Assert.IsFalse(Jid.TryParse(":1@s.whatsapp.net", out _));
+        Assert.IsFalse(Jid.TryParse(":1@lid", out _));
+        Assert.IsFalse(Jid.TryParse("123-@interop", out _));
+    }
+
+    [TestMethod]
+    public void TestJidIsPnBotMatchesCanonicalRegex()
+    {
+        Assert.IsTrue(Jid.Pn("13135550002").IsPnBot());
+        Assert.IsTrue(Jid.Pn("13135550002").IsBot());
+        Assert.IsTrue(Jid.Pn("13165550012").IsPnBot());
+        Assert.IsTrue(Jid.Pn("13165550012").IsBot());
+
+        Assert.IsFalse(Jid.Pn("1313555").IsPnBot());
+        Assert.IsFalse(Jid.Pn("131355512345").IsPnBot());
+        Assert.IsFalse(Jid.Pn("1313555abcd").IsPnBot());
+        Assert.IsFalse(Jid.Pn("131655500123").IsPnBot());
+        Assert.IsFalse(Jid.PnDevice("13135550002", 1).IsPnBot());
+    }
+
+    [TestMethod]
+    public void TestJidIsHostedMatchesCanonicalWid()
+    {
+        Assert.IsTrue(Jid.Parse("5511999887766:99@hosted").IsHosted());
+        Assert.IsTrue(Jid.Parse("100000012345678:99@hosted.lid").IsHosted());
+        Assert.IsTrue(Jid.PnDevice("5511999887766", 99).IsHosted());
+        Assert.IsTrue(Jid.LidDevice("100000012345678", 99).IsHosted());
+
+        Assert.IsFalse(Jid.Pn("5511999887766").IsHosted());
+        Assert.IsFalse(Jid.PnDevice("5511999887766", 1).IsHosted());
+        Assert.IsFalse(Jid.LidDevice("100000012345678", 2).IsHosted());
+    }
 }

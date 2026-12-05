@@ -96,6 +96,25 @@ public sealed class BusinessClient
             : users.Values.FirstOrDefault()?.VerifiedName;
     }
 
+    public async Task<IReadOnlyDictionary<string, UsyncUserResult>> GetVerifiedNamesAsync(
+        IReadOnlyList<Jid> userJids,
+        UsyncContext context = UsyncContext.Background,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(userJids);
+        if (userJids.Count == 0)
+        {
+            return new Dictionary<string, UsyncUserResult>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        var bare = userJids.Select(static j => j.ToNonAd()).Distinct().ToArray();
+        return await _usync.GetUserInfoAsync(
+            bare,
+            UsyncProtocolSet.Business | UsyncProtocolSet.Lid,
+            context,
+            ct).ConfigureAwait(false);
+    }
+
     // ─── Catalog & Collections (Owner + Visitor GraphQL) ──────────────────
 
     public bool TryResolveCatalogNonceNotification(string nonce)
@@ -165,20 +184,31 @@ public sealed class BusinessClient
             afterCursor);
 
         JsonElement data;
-        if (isOwn)
+        try
         {
-            data = await ExecuteOwnerCatalogHttpAsync(MexStanzas.BizQueryOwnerCollections.Id, variables, ct).ConfigureAwait(false);
+            if (isOwn)
+            {
+                data = await ExecuteOwnerCatalogHttpAsync(MexStanzas.BizQueryOwnerCollections.Id, variables, ct).ConfigureAwait(false);
+            }
+            else if (!string.IsNullOrWhiteSpace(visitorToken))
+            {
+                data = await ExecuteVisitorCatalogHttpAsync(MexStanzas.BizQueryCollections.Id, variables, visitorToken, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                MexExecutionResponse mexResp = await _mexClient.ExecuteAsync(MexStanzas.BizQueryCollections, variables, ct: ct).ConfigureAwait(false);
+                data = mexResp.Data is { ValueKind: JsonValueKind.Object } d
+                    ? d
+                    : throw new BusinessCatalogException("Visitor collections MEX query returned no data.");
+            }
         }
-        else if (!string.IsNullOrWhiteSpace(visitorToken))
+        catch (BusinessCatalogException ex) when (ex.ErrorCode == 2498052)
         {
-            data = await ExecuteVisitorCatalogHttpAsync(MexStanzas.BizQueryCollections.Id, variables, visitorToken, ct).ConfigureAwait(false);
+            return new BusinessCollections(Array.Empty<BusinessCollection>(), null);
         }
-        else
+        catch (MexException ex) when (ex.Errors.FirstOrDefault()?.Extensions?.ErrorCode == 2498052)
         {
-            MexExecutionResponse mexResp = await _mexClient.ExecuteAsync(MexStanzas.BizQueryCollections, variables, ct: ct).ConfigureAwait(false);
-            data = mexResp.Data is { ValueKind: JsonValueKind.Object } d
-                ? d
-                : throw new BusinessCatalogException("Visitor collections MEX query returned no data.");
+            return new BusinessCollections(Array.Empty<BusinessCollection>(), null);
         }
 
         return BusinessStanzas.ParseCollectionsResponse(data);
@@ -247,7 +277,7 @@ public sealed class BusinessClient
         {
             return await PostCatalogGraphQlAsync(BusinessStanzas.OwnerCatalogEndpoint, payload, http, ct).ConfigureAwait(false);
         }
-        catch (BusinessCatalogException ex) when (ex.ErrorCode == 190)
+        catch (BusinessCatalogException ex) when (ex.ErrorCode is 190 or 400)
         {
             await InvalidateOwnerTokenAsync(token, ct).ConfigureAwait(false);
             throw;
@@ -285,7 +315,17 @@ public sealed class BusinessClient
 
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeoutCts.CancelAfter(NonceWaitTimeout);
-                string nonce = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                string nonce;
+                try
+                {
+                    nonce = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+                {
+                    throw new BusinessCatalogException(
+                        $"Timed out waiting {NonceWaitTimeout.TotalSeconds:F0}s for wa_ad_account_nonce notification.",
+                        inner: ex);
+                }
 
                 Node tokenResp = await _iqClient.SendIqAsync(
                     BusinessStanzas.BuildCatalogTokenExchangeIq(_iqClient.NextRequestId(), nonce),

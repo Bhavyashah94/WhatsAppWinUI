@@ -452,13 +452,8 @@ public static class PairCodeCrypto
 
     private static void IncrementBigEndianCounter(Span<byte> counter)
     {
+        // WebCrypto AES-CTR uses length: 64, so only the rightmost 64 bits increment modulo 2^64.
         ulong lo = BinaryPrimitives.ReadUInt64BigEndian(counter.Slice(8, 8));
-        ulong nextLo = unchecked(lo + 1);
-        BinaryPrimitives.WriteUInt64BigEndian(counter.Slice(8, 8), nextLo);
-        if (nextLo == 0)
-        {
-            ulong hi = BinaryPrimitives.ReadUInt64BigEndian(counter.Slice(0, 8));
-            BinaryPrimitives.WriteUInt64BigEndian(counter.Slice(0, 8), unchecked(hi + 1));
-        }
+        BinaryPrimitives.WriteUInt64BigEndian(counter.Slice(8, 8), unchecked(lo + 1));
     }
 }

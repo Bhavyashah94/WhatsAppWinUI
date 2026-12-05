@@ -317,7 +317,7 @@ public static class TcTokenProtocol
                 "token",
                 new Dictionary<string, NodeValue>(StringComparer.Ordinal)
                 {
-                    ["jid"] = jids[i],
+                    ["jid"] = jids[i].ToNonAd(),
                     ["t"] = tsStr,
                     ["type"] = TrustedContactType
                 });

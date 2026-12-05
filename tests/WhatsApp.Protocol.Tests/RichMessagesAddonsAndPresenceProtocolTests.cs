@@ -35,6 +35,16 @@ public sealed class RichMessagesAddonsAndPresenceProtocolTests
         CollectionAssert.AreEqual(
             new byte[] { 0x0a, 0x04, 1, 2, 3, 4 },
             AddonEncryption.DecryptAddon(pollEnc, iv, secret, "POLL-1", parent, mod, AddonModificationType.PollVote));
+
+        // Two-stage media poll option hash: SHA256(lowerHex(SHA256("Pizza")) + fileSha256Hex)
+        const string fileSha256Hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        byte[] expectedMediaHash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes("f12958816a49adfa2c6c8de8dd2144c163e92c5e375de964d533187c7d236c36" + fileSha256Hex));
+        CollectionAssert.AreEqual(expectedMediaHash, AddonEncryption.HashPollOption("Pizza", fileSha256Hex));
+
+        // Non-empty wrong-length IV override must throw instead of silently falling back to random IV
+        Assert.ThrowsException<ArgumentException>(() =>
+            AddonEncryption.EncryptAddon([1, 2, 3], secret, "POLL-1", parent, mod, AddonModificationType.PollVote, new byte[8]));
     }
 
     [TestMethod]
@@ -81,6 +91,13 @@ public sealed class RichMessagesAddonsAndPresenceProtocolTests
         });
         Assert.AreEqual("media", MessageStanzas.ClassifyStanzaType(spoiler));
         Assert.AreEqual("image", MessageStanzas.ClassifyMediaType(spoiler));
+        Assert.IsTrue(spoiler.SpoilerMessage.Message.ImageMessage.ContextInfo.IsSpoiler);
+
+        Message textSpoiler = RichMessageBuilders.WrapSpoiler(new Message { Conversation = "Hidden text" });
+        Assert.IsFalse(textSpoiler.SpoilerMessage.Message.HasConversation);
+        Assert.AreEqual("Hidden text", textSpoiler.SpoilerMessage.Message.ExtendedTextMessage.Text);
+        Assert.IsTrue(textSpoiler.SpoilerMessage.Message.ExtendedTextMessage.ContextInfo.IsSpoiler);
+        Assert.AreEqual("text", MessageStanzas.ClassifyStanzaType(textSpoiler));
 
         Message draft = RichMessageBuilders.BuildDraftMessageSync(Jid.Pn("15559990000"), "unsent draft", 1700000555000);
         Assert.AreEqual(Message.Types.ProtocolMessage.Types.Type.DraftMessageSync, draft.ProtocolMessage.Type);
@@ -129,5 +146,138 @@ public sealed class RichMessagesAddonsAndPresenceProtocolTests
         Assert.IsTrue(contact.ContactMessage.Vcard.Contains("waid=15551234567"));
         Assert.AreEqual("media", MessageStanzas.ClassifyStanzaType(contact));
         Assert.AreEqual("vcard", MessageStanzas.ClassifyMediaType(contact));
+    }
+
+    [TestMethod]
+    public void ParseIncomingPresence_And_ChatState_MatchCanonicalEdgeCases()
+    {
+        var fakeTime = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1700000999));
+        Jid user = Jid.Lid("100000000000001");
+        Jid group = Jid.Parse("120363001@g.us");
+
+        // Unavailable without `last` falls back to current unix time
+        ParsedPresenceStanza? unavailNoLast = PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = user, ["type"] = "unavailable" }),
+            fakeTime);
+        Assert.IsNotNull(unavailNoLast);
+        Assert.AreEqual(PresenceStatus.Unavailable, unavailNoLast.Status);
+        Assert.AreEqual(1700000999L, unavailNoLast.LastSeenSeconds);
+        Assert.IsFalse(unavailNoLast.IsDenied);
+
+        // Unavailable with last="deny" / "none" / "error"
+        ParsedPresenceStanza? denied = PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = user, ["type"] = "unavailable", ["last"] = "deny" }),
+            fakeTime);
+        Assert.IsNotNull(denied);
+        Assert.IsTrue(denied.IsDenied);
+        Assert.IsNull(denied.LastSeenSeconds);
+
+        ParsedPresenceStanza? noneLast = PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = user, ["type"] = "unavailable", ["last"] = "none" }),
+            fakeTime);
+        Assert.IsNotNull(noneLast);
+        Assert.IsFalse(noneLast.IsDenied);
+        Assert.IsNull(noneLast.LastSeenSeconds);
+
+        // Unavailable with numeric `last`
+        ParsedPresenceStanza? numericLast = PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = user, ["type"] = "unavailable", ["last"] = "1700000123" }),
+            fakeTime);
+        Assert.IsNotNull(numericLast);
+        Assert.AreEqual(1700000123L, numericLast.LastSeenSeconds);
+
+        // Available ignores `last` and rejects invalid `type`
+        ParsedPresenceStanza? availWithLast = PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = user, ["last"] = "1700000123" }),
+            fakeTime);
+        Assert.IsNotNull(availWithLast);
+        Assert.AreEqual(PresenceStatus.Available, availWithLast.Status);
+        Assert.IsNull(availWithLast.LastSeenSeconds);
+
+        Assert.IsNull(PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = user, ["type"] = "error" })));
+
+        // Group presence (GroupAvailable / GroupUnavailable)
+        ParsedPresenceStanza? grpAvail = PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = group, ["count"] = "5" }));
+        Assert.IsNotNull(grpAvail);
+        Assert.AreEqual(PresenceStatus.Available, grpAvail.Status);
+        Assert.AreEqual(5, grpAvail.GroupCount);
+
+        ParsedPresenceStanza? grpUnavail = PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = group, ["type"] = "unavailable" }));
+        Assert.IsNotNull(grpUnavail);
+        Assert.AreEqual(PresenceStatus.Unavailable, grpUnavail.Status);
+        Assert.AreEqual(0, grpUnavail.GroupCount);
+
+        Assert.IsNull(PresenceStanzas.ParseIncomingPresence(
+            new Node("presence", new Dictionary<string, NodeValue> { ["from"] = group, ["count"] = "1025" })));
+
+        // ChatState edge cases
+        Assert.IsNull(PresenceStanzas.ParseIncomingChatState(
+            new Node("chatstate", new Dictionary<string, NodeValue> { ["from"] = user })));
+        Assert.IsNull(PresenceStanzas.ParseIncomingChatState(
+            new Node("chatstate", new Dictionary<string, NodeValue> { ["from"] = user },
+                new[] { new Node("composing", new Dictionary<string, NodeValue> { ["media"] = "video" }) })));
+        Assert.IsNull(PresenceStanzas.ParseIncomingChatState(
+            new Node("chatstate", new Dictionary<string, NodeValue> { ["from"] = group },
+                new[] { new Node("composing") })));
+        Assert.IsNull(PresenceStanzas.ParseIncomingChatState(
+            new Node("chatstate", new Dictionary<string, NodeValue> { ["from"] = group, ["participant"] = "not-a-jid" },
+                new[] { new Node("composing") })));
+
+        ParsedChatStateStanza? grpTyping = PresenceStanzas.ParseIncomingChatState(
+            new Node("chatstate", new Dictionary<string, NodeValue> { ["from"] = group, ["participant"] = user },
+                new[] { new Node("composing") }));
+        Assert.IsNotNull(grpTyping);
+        Assert.AreEqual(group, grpTyping.ChatJid);
+        Assert.AreEqual(user, grpTyping.Participant);
+        Assert.AreEqual(ChatActivity.Typing, grpTyping.Activity);
+    }
+
+    [TestMethod]
+    public void RichMessageBuilders_MatchCanonicalEdgeCases_ViewOncePtt_CaptionedDoc_VCardEscape_And_EmptyQuizOption()
+    {
+        // PTT view-once wraps in ViewOnceMessageV2Extension and preserves outer MessageContextInfo
+        byte[] secret = new byte[32];
+        secret[0] = 0x42;
+        Message ptt = RichMessageBuilders.BuildAudioMessage(
+            "https://cdn/ptt", "/v/ptt", "audio/ogg; codecs=opus",
+            [1], [2], new byte[32], 256, 1700000000, 5, ptt: true);
+        ptt.MessageContextInfo = new MessageContextInfo { MessageSecret = Google.Protobuf.ByteString.CopyFrom(secret) };
+
+        Message pttViewOnce = RichMessageBuilders.WrapViewOnce(ptt);
+        Assert.IsNotNull(pttViewOnce.ViewOnceMessageV2Extension);
+        Assert.IsNull(pttViewOnce.ViewOnceMessageV2);
+        Assert.IsNull(pttViewOnce.ViewOnceMessageV2Extension.Message.MessageContextInfo);
+        Assert.IsNotNull(pttViewOnce.MessageContextInfo);
+
+        // Captioned document wraps in DocumentWithCaptionMessage
+        Message captionedDoc = RichMessageBuilders.BuildDocumentMessage(
+            "https://cdn/doc", "/v/doc", "application/pdf", "spec.pdf",
+            [1], [2], new byte[32], 1024, 1700000000, caption: "Read me");
+        Assert.IsNotNull(captionedDoc.DocumentWithCaptionMessage);
+        Assert.IsNull(captionedDoc.DocumentMessage);
+        Assert.AreEqual("Read me", captionedDoc.DocumentWithCaptionMessage.Message.DocumentMessage.Caption);
+
+        // BuildVCard escapes \, ;, , and uses \n line endings
+        string vcard = RichMessageBuilders.BuildVCard("Doe, John; Jr.\\Sr.", "+15551234567", "Acme, Inc.; Div\\1");
+        Assert.IsFalse(vcard.Contains("\r\n", StringComparison.Ordinal));
+        Assert.IsTrue(vcard.Contains("FN:Doe\\, John\\; Jr.\\\\Sr.\n", StringComparison.Ordinal));
+        Assert.IsTrue(vcard.Contains("ORG:Acme\\, Inc.\\; Div\\\\1\n", StringComparison.Ordinal));
+
+        // Empty quizCorrectOption must not produce PollType.Quiz without CorrectAnswer
+        Message regularPoll = RichMessageBuilders.BuildPollCreation("Q?", ["A", "B"], quizCorrectOption: "");
+        Assert.AreEqual(Message.Types.PollType.Poll, regularPoll.PollCreationMessageV3.PollType);
+        Assert.IsNull(regularPoll.PollCreationMessageV3.CorrectAnswer);
+
+        Message nlRegularPoll = RichMessageBuilders.BuildNewsletterPollCreation("Q?", ["A", "B"], quizCorrectOption: "");
+        Assert.AreEqual(Message.Types.PollType.Poll, nlRegularPoll.PollCreationMessageV3.PollType);
+        Assert.IsNull(nlRegularPoll.PollCreationMessageV3.CorrectAnswer);
+    }
+
+    private sealed class FakeTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 }

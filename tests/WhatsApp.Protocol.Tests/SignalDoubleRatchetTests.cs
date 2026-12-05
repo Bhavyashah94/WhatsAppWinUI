@@ -247,4 +247,22 @@ public sealed class SignalDoubleRatchetTests
         Assert.IsFalse(bobSession.TryGetSkippedKey(dummyRatchet, 0, out _));
         Assert.IsTrue(bobSession.TryGetSkippedKey(dummyRatchet, (uint)(SignalSession.MaxSkippedKeys + 24), out _));
     }
+
+    [TestMethod]
+    public void DecryptPreKey_MissingOneTimePreKey_ThrowsCryptographicException()
+    {
+        var aliceId = Curve25519.GenerateKeyPair();
+        var bobId = Curve25519.GenerateKeyPair();
+        var bobSpk = Curve25519.GenerateKeyPair();
+        var bobOpk = Curve25519.GenerateKeyPair();
+
+        byte[] spkSig = XEdDSA.Sign(bobId.PrivateKey, PreKeySignalMessage.TagKey(bobSpk.PublicKey));
+        var bundleWithOpk = new PreKeyBundle(7001, 1, 5, bobSpk.PublicKey, spkSig, bobId.PublicKey, PreKeyId: 42, PreKeyPublic: bobOpk.PublicKey);
+        var aliceSession = SignalCipher.InitiateSession(bundleWithOpk, aliceId, 8001);
+        var pk = SignalCipher.Encrypt(aliceSession, "hello-opk"u8, aliceId, 8001);
+
+        var ex = Assert.ThrowsException<CryptographicException>(() =>
+            SignalCipher.DecryptPreKey(PreKeySignalMessage.Parse(pk.Bytes), bobId, bobSpk, localOneTimePreKey: null));
+        StringAssert.Contains(ex.Message, "one-time pre-key 42");
+    }
 }

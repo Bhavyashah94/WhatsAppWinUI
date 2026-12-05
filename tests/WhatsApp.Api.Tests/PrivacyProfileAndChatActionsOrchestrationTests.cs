@@ -111,14 +111,28 @@ public sealed class PrivacyProfileAndChatActionsOrchestrationTests
         wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = dmReq.GetAttr("id")!, ["type"] = "result" }));
         await dmTask;
 
+        // 1b) IssuePrivacyTokenAsync (normalizes device JID to user JID) + empty list no-op
+        await privacy.IssuePrivacyTokensAsync(Array.Empty<Jid>());
+        Task tcTask = privacy.IssuePrivacyTokenAsync(Jid.LidDevice("100000000000002", 3), 1700000050);
+        Node tcReq = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("privacy", tcReq.GetAttr("xmlns"));
+        Assert.AreEqual("set", tcReq.GetAttr("type"));
+        Node? tokenNode = tcReq.GetChild("tokens")?.GetChild("token");
+        Assert.IsNotNull(tokenNode);
+        Assert.AreEqual("100000000000002@lid", tokenNode.GetAttr("jid"));
+        Assert.AreEqual("1700000050", tokenNode.GetAttr("t"));
+        Assert.AreEqual("trusted_contact", tokenNode.GetAttr("type"));
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = tcReq.GetAttr("id")!, ["type"] = "result" }));
+        await tcTask;
+
         // 2) Profile SetPushName (no syncd -> Synced=false, presence sent + local persisted) + MEX TextStatus (live doc ID 9152604461510864)
-        Task<PushNameOutcome> pushTask = profile.SetPushNameAsync("Bhavya");
+        Task<PushNameOutcome> pushTask = profile.SetPushNameAsync("Alex");
         Node presNode = await wire.ReadClientNodeAsync();
         Assert.AreEqual("presence", presNode.Tag);
-        Assert.AreEqual("Bhavya", presNode.GetAttr("name"));
+        Assert.AreEqual("Alex", presNode.GetAttr("name"));
         PushNameOutcome pushOutcome = await pushTask;
         Assert.IsFalse(pushOutcome.Synced);
-        Assert.AreEqual("Bhavya", (await backend.Device.LoadAsync())?.PushName);
+        Assert.AreEqual("Alex", (await backend.Device.LoadAsync())?.PushName);
 
         Task textStatusTask = profile.SetTextStatusAsync("Deep in .NET", "🚀", TimeSpan.FromHours(8));
         Node textMexReq = await wire.ReadClientNodeAsync();
@@ -292,6 +306,8 @@ public sealed class PrivacyProfileAndChatActionsOrchestrationTests
         await chatActions.MarkChatAsReadAsync(peerLid, true);
         await chatActions.LockChatAsync(peerLid, true);
         await chatActions.StarMessageAsync(peerLid, new ChatMessageRef("M-9", FromMe: true), true);
+        await chatActions.StarMessageAsync(peerLid, new ChatMessageRef("M-10", FromMe: false, Participant: peerPn), true);
+        await chatActions.StarMessageAsync(Jid.Parse("120363000111222333@g.us"), new ChatMessageRef("M-11", FromMe: false, Participant: Jid.Parse("100000000000077:2@lid")), true);
         await chatActions.DeleteMessageForMeAsync(peerLid, new ChatMessageRef("M-9", FromMe: true, TimestampSeconds: 1700000000), deleteMedia: true);
         await chatActions.ClearChatAsync(peerLid, new ClearChatOptions(DeleteStarred: true, DeleteMedia: false));
         await chatActions.DeleteChatAsync(peerLid, deleteMedia: true);
@@ -299,14 +315,21 @@ public sealed class PrivacyProfileAndChatActionsOrchestrationTests
         await chatActions.SetFavoriteStickerAsync("stk-hash", true);
         await chatActions.RemoveRecentStickerAsync("stk-hash", 1700000000);
         await contacts.SaveContactAsync(peerPn, "Alice Smith", "Alice");
-        await contacts.SaveLidContactAsync(peerLid, "Alice Smith", "Alice");
+        await contacts.SaveLidContactAsync(peerLid, "Alice Smith", "Alice", username: "@alice");
         await contacts.DeleteContactAsync(peerPn);
+        await contacts.DeleteLidContactAsync(peerLid);
 
-        Assert.AreEqual(18, sentMutations.Count);
+        Assert.AreEqual(21, sentMutations.Count);
         Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.Regular && m.Index is ["setting_disableLinkPreviews"]));
+        Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.Regular && m.Index is ["setting_channels_personalised_recommendation_optout"]));
         Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.RegularLow && m.Index is ["pin_v1", _] && m.Version == AppStateSchemas.Pin.Version));
+        Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.RegularHigh && m.Index is ["star", _, "M-10", "0", "0"]));
+        Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.RegularHigh && m.Index is ["star", "120363000111222333@g.us", "M-11", "0", var p] && p == peerLid.ToString()));
         Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.RegularHigh && m.Index is ["clearChat", _, "1", "0"] && m.Version == AppStateSchemas.ClearChat.Version));
         Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.RegularHigh && m.Index is ["deleteChat", _, "1"] && m.Version == AppStateSchemas.DeleteChat.Version));
+        Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.CriticalUnblockLow && m.Op == SyncdMutation.Types.SyncdOperation.Set && m.Index is ["lid_contact", _] && m.Value?.LidContactAction?.Username == "alice"));
         Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.CriticalUnblockLow && m.Op == SyncdMutation.Types.SyncdOperation.Remove && m.Index is ["contact", _]));
+        Assert.IsTrue(sentMutations.Any(m => m.Collection == AppStateCollections.CriticalUnblockLow && m.Op == SyncdMutation.Types.SyncdOperation.Remove && m.Index is ["lid_contact", _] && m.Version == AppStateSchemas.LidContact.Version));
+        Assert.ThrowsException<ArgumentException>(() => contacts.DeleteLidContactAsync(peerPn));
     }
 }

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Threading.Channels;
 using Whatsapp;
 using WhatsApp.Protocol.Abstractions;
@@ -57,6 +58,7 @@ public sealed class PairingHandler : IAsyncDisposable
     private CancellationTokenSource? _qrRotationCts;
     private Task? _qrRotationTask;
     private PairCodeFlowState? _pairCodeState;
+    private bool _advSecretModifiedByPairCode;
     private long _fallbackIqSeq;
     private int _disposed;
 
@@ -203,6 +205,11 @@ public sealed class PairingHandler : IAsyncDisposable
         try
         {
             _pairCodeState = null;
+            if (_advSecretModifiedByPairCode)
+            {
+                _credentials.AdvSecretKey = RandomNumberGenerator.GetBytes(32);
+                _advSecretModifiedByPairCode = false;
+            }
         }
         finally
         {
@@ -272,12 +279,44 @@ public sealed class PairingHandler : IAsyncDisposable
 
         if (PairCodeCrypto.IsRefreshCodeNotification(notificationNode))
         {
-            await _emitEventAsync(new PairCodeRefreshRequestedEvent()).ConfigureAwait(false);
+            byte[]? refreshRef = notificationNode
+                .GetChild("link_code_companion_reg")
+                ?.GetChild("link_code_pairing_ref")
+                ?.Content is NodeContent.BytesContent refBytes
+                ? refBytes.Bytes
+                : null;
+
+            bool shouldEmitRefresh;
+            await _pairLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                shouldEmitRefresh = _pairCodeState is { Completed: false } state
+                    && refreshRef is not null
+                    && state.PairingRef.AsSpan().SequenceEqual(refreshRef);
+            }
+            finally
+            {
+                _pairLock.Release();
+            }
+
+            if (shouldEmitRefresh)
+            {
+                await _emitEventAsync(new PairCodeRefreshRequestedEvent()).ConfigureAwait(false);
+            }
             return true;
         }
 
         if (!PairCodeCrypto.TryParsePrimaryHelloNotification(notificationNode, out var primaryHello) || primaryHello is null)
         {
+            if (string.Equals(
+                    notificationNode.GetChild("link_code_companion_reg")?.GetAttr("stage"),
+                    "primary_hello",
+                    StringComparison.Ordinal))
+            {
+                await _emitEventAsync(new PairErrorEvent(null, null, 400, "Malformed primary_hello notification."))
+                    .ConfigureAwait(false);
+                return true;
+            }
             return false;
         }
 
@@ -292,11 +331,12 @@ public sealed class PairingHandler : IAsyncDisposable
             return;
         }
 
-        byte[] wrappedBundle;
-        string phoneDigits;
-        byte[] pairingRef;
+        byte[] wrappedBundle = [];
+        string phoneDigits = string.Empty;
+        byte[] pairingRef = [];
         bool emitRefresh = false;
         bool emitTooManyAttempts = false;
+        PairErrorEvent? primaryHelloError = null;
 
         await _pairLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -315,35 +355,50 @@ public sealed class PairingHandler : IAsyncDisposable
             if (_options.TimeProvider.GetUtcNow() > state.ExpiresAtUtc)
             {
                 emitRefresh = true;
-                wrappedBundle = [];
-                phoneDigits = string.Empty;
-                pairingRef = [];
             }
             else if (state.PrimaryHelloCount >= PairCodeCrypto.MaxPrimaryHelloAttempts)
             {
                 emitTooManyAttempts = true;
                 _pairCodeState = null;
-                wrappedBundle = [];
-                phoneDigits = string.Empty;
-                pairingRef = [];
             }
             else
             {
                 state.PrimaryHelloCount++;
-                byte[] primaryEphPub = PairCodeCrypto.DecryptPrimaryEphemeralPublicKey(hello.WrappedPrimaryEphemeralPub, state.Code);
-                WrappedKeyBundleResult bundle = PairCodeCrypto.PrepareKeyBundle(
-                    state.EphemeralKeyPair,
-                    primaryEphPub,
-                    hello.PrimaryIdentityPub,
-                    _credentials.IdentityKey);
+                WrappedKeyBundleResult bundle;
+                try
+                {
+                    byte[] primaryEphPub = PairCodeCrypto.DecryptPrimaryEphemeralPublicKey(hello.WrappedPrimaryEphemeralPub, state.Code);
+                    bundle = PairCodeCrypto.PrepareKeyBundle(
+                        state.EphemeralKeyPair,
+                        primaryEphPub,
+                        hello.PrimaryIdentityPub,
+                        _credentials.IdentityKey);
+                }
+                catch (Exception ex) when (ex is CryptographicException or ArgumentException or InvalidOperationException)
+                {
+                    primaryHelloError = new PairErrorEvent(null, null, 400, "Failed to verify primary hello.");
+                    bundle = default!;
+                }
 
-                // Pre-wire durability: persist derived AdvSecretKey before sending companion_finish.
-                _credentials.AdvSecretKey = bundle.AdvSecretKey;
-                await _deviceStore.SaveAsync(_credentials, ct).ConfigureAwait(false);
-
-                wrappedBundle = bundle.WrappedBundle;
-                phoneDigits = state.PhoneDigits;
-                pairingRef = state.PairingRef;
+                if (primaryHelloError is null)
+                {
+                    // Pre-wire durability: persist derived AdvSecretKey before sending companion_finish.
+                    byte[] prevAdvSecret = _credentials.AdvSecretKey;
+                    _credentials.AdvSecretKey = bundle.AdvSecretKey;
+                    try
+                    {
+                        await _deviceStore.SaveAsync(_credentials, ct).ConfigureAwait(false);
+                        _advSecretModifiedByPairCode = true;
+                        wrappedBundle = bundle.WrappedBundle;
+                        phoneDigits = state.PhoneDigits;
+                        pairingRef = state.PairingRef;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _credentials.AdvSecretKey = prevAdvSecret;
+                        primaryHelloError = new PairErrorEvent(null, null, 500, "internal-error");
+                    }
+                }
             }
         }
         finally
@@ -360,6 +415,12 @@ public sealed class PairingHandler : IAsyncDisposable
         if (emitTooManyAttempts)
         {
             await _emitEventAsync(new PairErrorEvent(null, null, 400, "Too many code attempts. Generate a new code.")).ConfigureAwait(false);
+            return;
+        }
+
+        if (primaryHelloError is not null)
+        {
+            await _emitEventAsync(primaryHelloError).ConfigureAwait(false);
             return;
         }
 
@@ -437,6 +498,12 @@ public sealed class PairingHandler : IAsyncDisposable
 
             (previousCts, previousTask) = DetachQrRotationLocked();
 
+            if (_advSecretModifiedByPairCode)
+            {
+                _credentials.AdvSecretKey = RandomNumberGenerator.GetBytes(32);
+                _advSecretModifiedByPairCode = false;
+            }
+
             // Acknowledge receipt of the pairing refs immediately before starting rotation.
             await _sendStanzaAsync(PairingStanzas.BuildResultAck(reqId), ct).ConfigureAwait(false);
 
@@ -509,6 +576,7 @@ public sealed class PairingHandler : IAsyncDisposable
 
             // Crypto verified: retire active QR rotation / pair-code flow now.
             (previousCts, previousTask) = DetachQrRotationLocked();
+            _advSecretModifiedByPairCode = false;
             if (_pairCodeState is not null)
             {
                 _pairCodeState.Completed = true;
@@ -565,7 +633,8 @@ public sealed class PairingHandler : IAsyncDisposable
                 return;
             }
 
-            Node response = PairingStanzas.BuildPairSuccessResponse(parsed.RequestId, selfSignedBytes, keyIndex);
+            byte[] wireSignedBytes = PairingCrypto.StripAccountSignatureKey(selfSignedBytes);
+            Node response = PairingStanzas.BuildPairSuccessResponse(parsed.RequestId, wireSignedBytes, keyIndex);
             await _sendStanzaAsync(response, ct).ConfigureAwait(false);
             await _emitEventAsync(new PairSuccessEvent(
                     primaryJid.ToString(),

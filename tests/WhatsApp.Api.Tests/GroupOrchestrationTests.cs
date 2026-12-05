@@ -421,4 +421,199 @@ public sealed class GroupOrchestrationTests
         IReadOnlyList<MessageRecord> stored = await receiverBackend.History.GetMessagesAsync(groupJid.ToString(), beforeTimestamp: null, limit: 10);
         Assert.IsTrue(stored.Any(m => m.Id == "OLD-MSG-1" && m.Text == "Welcome to the team!"));
     }
+
+    [TestMethod]
+    public async Task GroupHistoryCoordinator_CagNonAdminRejected_And_RetrySkipsAlreadySentRecipient()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_700_010_000));
+        await using var senderBackend = new SqliteBackend(":memory:");
+        DeviceCredentials senderCreds = await SetupNodeCredentialsAsync(senderBackend, "15551110001", "100000000000001", 1);
+
+        var http = new MockGroupHistoryHttpClient();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var cache = new LidPnCache(clock);
+
+        var usync = new UsyncClient(wire.Iq, senderBackend, cache, clock);
+        var preKeyFetcher = new PreKeyFetchClient(wire.Iq, senderBackend, cache, senderCreds);
+        var retryCoord = new RetryCoordinator(wire.Socket, senderBackend, preKeyFetcher, cache, senderCreds, e => events.Writer.WriteAsync(e));
+        var messageSender = new MessageSender(wire.Socket, usync, preKeyFetcher, senderBackend, cache, senderCreds, retryCoord, clock);
+        var mediaTransfer = new MediaTransferClient(wire.Iq, http, clock);
+        var mex = new MexClient(wire.Iq);
+        var groups = new GroupClient(wire.Iq, mex, messageSender, senderBackend, cache, timeProvider: clock);
+        var groupHistory = new GroupHistoryCoordinator(wire.Iq, messageSender, mediaTransfer, senderCreds, clock);
+        groupHistory.UpdateAccountProps(new Dictionary<uint, string>
+        {
+            [AbPropsIq.PropGroupHistorySend] = "true",
+            [AbPropsIq.PropGroupHistoryCountLimit] = "10",
+            [AbPropsIq.PropGroupHistoryTimeLimitSecs] = "86400"
+        });
+
+        Jid groupJid = Jid.Parse("120363000000000889@g.us");
+        Jid newMemberLid = Jid.Parse("100000000000002@lid");
+        var historyMessages = new[]
+        {
+            new WebMessageInfo
+            {
+                Key = new MessageKey { RemoteJid = groupJid.ToString(), Id = "OLD-MSG-1", FromMe = true },
+                Message = new Message { Conversation = "Hi" },
+                MessageTimestamp = 1_700_009_000UL,
+                Status = WebMessageInfo.Types.Status.ServerAck
+            }
+        };
+
+        // 1) Non-admin in CAG (default_sub_group) with all_member_share is still SenderNotAuthorized
+        Task<GroupHistoryAddResult> cagTask = groupHistory.AddParticipantsWithHistoryAsync(
+            groups,
+            groupJid,
+            [newMemberLid],
+            [newMemberLid],
+            historyMessages);
+
+        Node addReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = addReq.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("add", null, new[] { new Node("participant", new Dictionary<string, NodeValue> { ["jid"] = newMemberLid }) })
+        }));
+
+        Node gqReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = gqReq.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("group", new Dictionary<string, NodeValue> { ["id"] = groupJid.User, ["addressing_mode"] = "lid" }, new Node[]
+            {
+                new("participant", new Dictionary<string, NodeValue> { ["jid"] = senderCreds.Lid!.Value.ToNonAd() }),
+                new("participant", new Dictionary<string, NodeValue> { ["jid"] = newMemberLid }),
+                new("default_sub_group"),
+                new("group_history"),
+                new("member_share_group_history_mode", "all_member_share")
+            })
+        }));
+
+        GroupHistoryAddResult cagRes = await cagTask;
+        Assert.AreEqual(GroupHistoryShareStatus.Skipped, cagRes.HistoryShare.Status);
+        Assert.AreEqual(GroupHistorySkipReason.SenderNotAuthorized, cagRes.HistoryShare.SkipReason);
+
+        // 2) RetryGroupHistoryAsync at Bundle stage skips if recipient now has group_history_sent=true
+        var meta = new Message.Types.MessageHistoryMetadata
+        {
+            MessageCount = 1,
+            OldestMessageTimestampInBundle = 1_700_009_000L
+        };
+        var retryToken = new GroupHistoryRetryToken(
+            groupJid,
+            [newMemberLid],
+            new Message { MessageHistoryBundle = new Message.Types.MessageHistoryBundle { MessageHistoryMetadata = meta } },
+            new Message { MessageHistoryNotice = new Message.Types.MessageHistoryNotice { MessageHistoryMetadata = meta } },
+            "BUNDLE-1",
+            "NOTICE-1",
+            1,
+            null,
+            GroupHistoryRetryStage.Bundle);
+
+        Task<GroupHistoryShareOutcome> retryTask = groupHistory.RetryGroupHistoryAsync(groups, retryToken);
+        Node gqReq2 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = gqReq2.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("group", new Dictionary<string, NodeValue> { ["id"] = groupJid.User, ["addressing_mode"] = "lid" }, new Node[]
+            {
+                new("participant", new Dictionary<string, NodeValue> { ["jid"] = senderCreds.Lid!.Value.ToNonAd(), ["type"] = "admin" }),
+                new("participant", new Dictionary<string, NodeValue> { ["jid"] = newMemberLid, ["group_history_sent"] = "true" }),
+                new("group_history")
+            })
+        }));
+        Node gpReq2 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = gpReq2.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("props", new Dictionary<string, NodeValue> { ["hash"] = "grp-h-1" })
+        }));
+
+        GroupHistoryShareOutcome retryRes = await retryTask;
+        Assert.AreEqual(GroupHistoryShareStatus.Skipped, retryRes.Status);
+        Assert.AreEqual(GroupHistorySkipReason.NoOptedInSuccessfulRecipients, retryRes.SkipReason);
+    }
+
+    [TestMethod]
+    public async Task GroupClient_DescriptionIdTracking_CreatorLidPnLearning_CreatePrivacyToken_And_BatchInvalidation()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        DeviceCredentials creds = await SetupNodeCredentialsAsync(backend, "15550000011", "100000000000011", 1);
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        var lidPn = new LidPnCache();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+
+        var usync = new UsyncClient(wire.Iq, backend, lidPn);
+        var preKeyFetcher = new PreKeyFetchClient(wire.Iq, backend, lidPn, creds);
+        var retryCoord = new RetryCoordinator(wire.Socket, backend, preKeyFetcher, lidPn, creds, e => events.Writer.WriteAsync(e));
+        var sender = new MessageSender(wire.Socket, usync, preKeyFetcher, backend, lidPn, creds, retryCoord);
+        var mex = new MexClient(wire.Iq);
+        var groups = new GroupClient(wire.Iq, mex, sender, backend, lidPn, emitEvent: e => events.Writer.WriteAsync(e));
+
+        Jid groupJid = Jid.Parse("120363000000000777@g.us");
+        Jid memberLid = Jid.Parse("100000000000077@lid");
+        Jid creatorLid = Jid.Parse("100000000000088@lid");
+        Jid creatorPn = Jid.Parse("15550000088@s.whatsapp.net");
+        byte[] tcToken = [0xAA, 0xBB, 0xCC, 0xDD];
+        await backend.Protocol.StoreTcTokenAsync(memberLid.ToNonAdString(), tcToken, 1700000000);
+
+        // 1) CreateGroupAsync populates PrivacyToken and learns Creator/CreatorPn mapping
+        Task<GroupMetadata> createTask = groups.CreateGroupAsync(new GroupCreateOptions(
+            "Token Group",
+            [new GroupParticipantOptions(memberLid)]));
+        Node createReq = await wire.ReadClientNodeAsync();
+        Node? pNode = createReq.GetChild("create")?.GetChild("participant");
+        Assert.IsNotNull(pNode);
+        CollectionAssert.AreEqual(tcToken, ((NodeContent.BytesContent)pNode.GetChild("privacy")!.Content!).Bytes);
+
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = createReq.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("group", new Dictionary<string, NodeValue>
+            {
+                ["id"] = groupJid.User,
+                ["subject"] = "Token Group",
+                ["creator"] = creatorLid,
+                ["creator_pn"] = creatorPn,
+                ["addressing_mode"] = "lid"
+            }, new[]
+            {
+                new Node("participant", new Dictionary<string, NodeValue> { ["jid"] = memberLid })
+            })
+        }));
+        await createTask;
+        Assert.AreEqual(creatorPn.ToNonAdString(), lidPn.TryGetPn(creatorLid.ToNonAdString(), out string? mappedCreatorPn) ? mappedCreatorPn : null);
+
+        // 2) SetDescriptionAsync updates cached DescriptionId so next update sends it as prev, and delete clears it
+        Task setDesc1 = groups.SetDescriptionAsync(groupJid, "First desc");
+        Node descReq1 = await wire.ReadClientNodeAsync();
+        string? firstDescId = descReq1.GetChild("description")?.GetAttr("id");
+        Assert.IsFalse(string.IsNullOrEmpty(firstDescId));
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = descReq1.GetAttr("id")!, ["type"] = "result" }));
+        await setDesc1;
+        Assert.IsTrue(groups.TryGetCached(groupJid, out GroupMetadata? afterDesc1));
+        Assert.AreEqual(firstDescId, afterDesc1?.DescriptionId);
+
+        Task setDesc2 = groups.SetDescriptionAsync(groupJid, null);
+        Node descReq2 = await wire.ReadClientNodeAsync();
+        Assert.AreEqual(firstDescId, descReq2.GetChild("description")?.GetAttr("prev"));
+        Assert.AreEqual("true", descReq2.GetChild("description")?.GetAttr("delete"));
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = descReq2.GetAttr("id")!, ["type"] = "result" }));
+        await setDesc2;
+        Assert.IsTrue(groups.TryGetCached(groupJid, out GroupMetadata? afterDel));
+        Assert.IsNull(afterDel?.DescriptionId);
+
+        // 3) FetchMetadataBatchAsync invalidates cache on NotFound/Forbidden
+        Task<IReadOnlyList<BatchGroupMetadataEntry>> batchTask = groups.FetchMetadataBatchAsync([groupJid]);
+        Node batchReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = batchReq.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("groups", null, new[]
+            {
+                new Node("group", new Dictionary<string, NodeValue> { ["id"] = groupJid.User, ["error"] = "404" })
+            })
+        }));
+        IReadOnlyList<BatchGroupMetadataEntry> batchRes = await batchTask;
+        Assert.AreEqual(BatchGroupLookupStatus.NotFound, batchRes[0].Status);
+        Assert.IsFalse(groups.TryGetCached(groupJid, out _));
+    }
 }

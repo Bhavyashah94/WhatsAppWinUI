@@ -242,6 +242,11 @@ public static class SrtpCipher
         ReadOnlySpan<byte> plaintextPayload,
         int warpMiTagLen = WarpMiTagLength)
     {
+        if (warpMiTagLen is < 1 or > 20)
+        {
+            throw new ArgumentOutOfRangeException(nameof(warpMiTagLen), warpMiTagLen, "WARP MI tag length must be between 1 and 20 bytes.");
+        }
+
         uint roc = rocTracker.Advance(seq);
         byte[] iv = BuildE2eRtpIv(sendKeys.Salt, ssrc, roc, seq);
         byte[] output = new byte[encodedRtpHeader.Length + plaintextPayload.Length + warpMiTagLen];
@@ -264,7 +269,7 @@ public static class SrtpCipher
         ushort seq,
         int warpMiTagLen = WarpMiTagLength)
     {
-        if (protectedPacket.Length < headerLength + warpMiTagLen)
+        if (headerLength < 0 || warpMiTagLen is < 1 or > 20 || protectedPacket.Length < headerLength + warpMiTagLen)
         {
             return null;
         }
@@ -316,11 +321,16 @@ public static class SrtpCipher
         }
 
         int idxStart = tagStart - 4;
-        uint index = BinaryPrimitives.ReadUInt32BigEndian(srtcpPacket.Slice(idxStart, 4)) & 0x7FFF_FFFFu;
-        byte[] iv = BuildE2eRtpIv(keys.Salt, senderSsrc, index >> 16, (ushort)(index & 0xFFFF));
+        uint rawIndex = BinaryPrimitives.ReadUInt32BigEndian(srtcpPacket.Slice(idxStart, 4));
+        bool encrypted = (rawIndex & 0x8000_0000u) != 0;
+        uint index = rawIndex & 0x7FFF_FFFFu;
 
         byte[] plain = srtcpPacket[..idxStart].ToArray();
-        CryptAes128CtrInPlace(keys.CipherKey, iv, plain.AsSpan(RtcpHeaderLength));
+        if (encrypted)
+        {
+            byte[] iv = BuildE2eRtpIv(keys.Salt, senderSsrc, index >> 16, (ushort)(index & 0xFFFF));
+            CryptAes128CtrInPlace(keys.CipherKey, iv, plain.AsSpan(RtcpHeaderLength));
+        }
         return (plain, index);
     }
 

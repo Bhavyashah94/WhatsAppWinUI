@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using Google.Protobuf;
 using WhatsApp.Protocol.Abstractions;
 using WhatsApp.Protocol.Binary;
 using WhatsApp.Protocol.Binary.Stanzas;
@@ -100,6 +101,16 @@ public sealed class MediaReuploadCoordinator
         {
             throw new ArgumentException("MediaKey must be 32 bytes.", nameof(request));
         }
+        if (request.ChatJid.IsNewsletter())
+        {
+            throw new MediaReuploadException(
+                MediaReuploadErrorKind.Rejected,
+                "Media reupload is not supported for newsletter messages.");
+        }
+        if (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<MediaRetryDecryptedResult>(ct);
+        }
 
         InFlightEntry entry;
         lock (_lock)
@@ -123,8 +134,8 @@ public sealed class MediaReuploadCoordinator
                 Participant = request.Participant?.ToNonAd(),
                 MediaKey32 = (byte[])request.MediaKey32.Clone()
             };
-            entry.SharedOperation = ExecuteRequestAsync(entry);
             _inFlight[request.MessageId] = entry;
+            entry.SharedOperation = ExecuteRequestAsync(entry);
         }
 
         return entry.SharedOperation.WaitAsync(ct);
@@ -229,11 +240,22 @@ public sealed class MediaReuploadCoordinator
                 throw new MediaReuploadException(MediaReuploadErrorKind.Rejected, $"Media retry notification returned server error {errCode}.", errCode);
             }
 
-            MediaRetryDecryptedResult result = MediaRetryCrypto.DecryptMediaRetryNotification(
-                entry.MediaKey32,
-                parsed.StanzaId,
-                parsed.EncIv12,
-                parsed.EncPayload);
+            MediaRetryDecryptedResult result;
+            try
+            {
+                result = MediaRetryCrypto.DecryptMediaRetryNotification(
+                    entry.MediaKey32,
+                    parsed.StanzaId,
+                    parsed.EncIv12,
+                    parsed.EncPayload);
+            }
+            catch (Exception ex) when (ex is CryptographicException or ArgumentException or InvalidProtocolBufferException)
+            {
+                throw new MediaReuploadException(
+                    MediaReuploadErrorKind.DecryptionFailed,
+                    $"Failed to decrypt mediaretry notification for '{entry.MessageId}': {ex.Message}",
+                    inner: ex);
+            }
 
             if (_emitEvent is not null)
             {

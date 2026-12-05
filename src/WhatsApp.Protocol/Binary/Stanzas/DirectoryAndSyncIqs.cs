@@ -17,18 +17,14 @@ public static class AppStateSyncIq
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(collectionName);
 
+        ulong effectiveVersion = version ?? 0;
+        bool effectiveReturnSnapshot = returnSnapshot || effectiveVersion == 0;
         var attrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal)
         {
-            ["name"] = collectionName
+            ["name"] = collectionName,
+            ["return_snapshot"] = effectiveReturnSnapshot ? "true" : "false",
+            ["version"] = effectiveVersion.ToString(CultureInfo.InvariantCulture)
         };
-        if (version is ulong v)
-        {
-            attrs["version"] = v.ToString(CultureInfo.InvariantCulture);
-        }
-        if (returnSnapshot)
-        {
-            attrs["return_snapshot"] = "true";
-        }
 
         return encodedPatch is { Length: > 0 }
             ? new Node("collection", attrs, new Node[] { new("patch", encodedPatch) })
@@ -223,7 +219,7 @@ public static class BlocklistIq
     public static IReadOnlyList<(Jid Jid, bool Blocked)> ParseBlocklistNotification(Node notification)
     {
         ArgumentNullException.ThrowIfNull(notification);
-        Node container = notification.GetChild("list") ?? notification;
+        Node container = notification.GetChild("list") ?? notification.GetChild("blocklist") ?? notification;
         var items = new List<(Jid, bool)>();
         foreach (Node item in container.GetChildren("item"))
         {

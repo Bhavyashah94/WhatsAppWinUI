@@ -256,6 +256,21 @@ public sealed class AppStateTests
         var exDup = Assert.ThrowsException<AppStateException>(() =>
             AppStateProcessor.ProcessPatch(dupPatch, new AppStateCollectionState(), _ => keys, _ => null, AppStateCollections.RegularLow));
         Assert.AreEqual(AppStateErrorKind.DuplicateIndexInPatch, exDup.Kind);
+
+        // Duplicate index inside one patch must still be rejected when validateMacs = false
+        var exDupNoMac = Assert.ThrowsException<AppStateException>(() =>
+            AppStateProcessor.ProcessPatch(dupPatch, new AppStateCollectionState(), _ => keys, _ => null, AppStateCollections.RegularLow, validateMacs: false));
+        Assert.AreEqual(AppStateErrorKind.DuplicateIndexInPatch, exDupNoMac.Kind);
+
+        // Terminal patch (ExitCode present) must fail immediately with TerminalPatch
+        var terminalPatch = new SyncdPatch
+        {
+            Version = new SyncdVersion { Version = 2 },
+            ExitCode = new ExitCode { Code = 100, Text = "missing_data" }
+        };
+        var exTerminal = Assert.ThrowsException<AppStateException>(() =>
+            AppStateProcessor.ProcessPatch(terminalPatch, res1.State, _ => keys, lookupMac, AppStateCollections.RegularLow));
+        Assert.AreEqual(AppStateErrorKind.TerminalPatch, exTerminal.Kind);
     }
 
     [TestMethod]
@@ -320,6 +335,54 @@ public sealed class AppStateTests
 
         Assert.AreEqual(CollectionSyncErrorKind.Fatal, parsed[2].Error?.Kind);
         Assert.AreEqual(400, parsed[2].Error?.Code);
+    }
+
+    [TestMethod]
+    public void AppStatePatchParser_HandlesVersionResourceLimitHasMoreAndInvalidInputs()
+    {
+        var colVersionAndEmptyHasMore = new Node(
+            "collection",
+            new Dictionary<string, NodeValue>
+            {
+                ["name"] = AppStateCollections.Regular,
+                ["version"] = "42",
+                ["has_more_patches"] = string.Empty
+            });
+
+        var colResourceLimit = new Node(
+            "collection",
+            new Dictionary<string, NodeValue>
+            {
+                ["name"] = AppStateCollections.RegularHigh,
+                ["type"] = "error",
+                ["has_more_patches"] = "false"
+            },
+            new Node[]
+            {
+                new("error", new Dictionary<string, NodeValue> { ["code"] = "419", ["text"] = "resource-limit" })
+            });
+
+        var sync = new Node("sync", new Node[] { colVersionAndEmptyHasMore, colResourceLimit });
+        var parsed = AppStatePatchParser.ParseCollections(sync);
+
+        Assert.AreEqual(2, parsed.Count);
+        Assert.AreEqual(42UL, parsed[0].Version);
+        Assert.IsTrue(parsed[0].HasMorePatches);
+
+        Assert.AreEqual(CollectionSyncErrorKind.ResourceLimit, parsed[1].Error?.Kind);
+        Assert.AreEqual(419, parsed[1].Error?.Code);
+        Assert.IsFalse(parsed[1].HasMorePatches);
+
+        var unknownNameNode = new Node(
+            "collection",
+            new Dictionary<string, NodeValue> { ["name"] = "not_a_collection" });
+        Assert.ThrowsException<InvalidDataException>(() => AppStatePatchParser.ParseSingleCollection(unknownNameNode));
+
+        var badSnapshotNode = new Node(
+            "collection",
+            new Dictionary<string, NodeValue> { ["name"] = AppStateCollections.Regular },
+            new Node[] { new("snapshot", new byte[] { 0xFF, 0xFF, 0xFF }) });
+        Assert.ThrowsException<InvalidDataException>(() => AppStatePatchParser.ParseSingleCollection(badSnapshotNode));
     }
 
     private static SyncdPatch BuildSignedPatch(

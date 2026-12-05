@@ -35,6 +35,7 @@ public sealed class MessageSender
     private readonly RetryCoordinator _retryCoordinator;
     private readonly TimeProvider _timeProvider;
     private readonly IHttpClient? _httpClient;
+    private readonly MediaTransferClient? _mediaTransfer;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<(string? ErrorCode, string? ErrorText)>> _ackWaiters = new(StringComparer.Ordinal);
     private long _msgSeq;
 
@@ -47,7 +48,8 @@ public sealed class MessageSender
         DeviceCredentials credentials,
         RetryCoordinator retryCoordinator,
         TimeProvider? timeProvider = null,
-        IHttpClient? httpClient = null)
+        IHttpClient? httpClient = null,
+        MediaTransferClient? mediaTransfer = null)
     {
         _socket = socket ?? throw new ArgumentNullException(nameof(socket));
         _usync = usync ?? throw new ArgumentNullException(nameof(usync));
@@ -58,6 +60,7 @@ public sealed class MessageSender
         _retryCoordinator = retryCoordinator ?? throw new ArgumentNullException(nameof(retryCoordinator));
         _timeProvider = timeProvider ?? TimeProvider.System;
         _httpClient = httpClient;
+        _mediaTransfer = mediaTransfer;
     }
 
     public string NextMessageId()
@@ -122,7 +125,7 @@ public sealed class MessageSender
             stanzaTypeOverride,
             extraNodes);
 
-        var (_, errCode, errText) = await SendWithOptionalAckWaitAsync(stanza, msgId, awaitServerAck, ct).ConfigureAwait(false);
+        var (ackReceived, errCode, errText) = await SendWithOptionalAckWaitAsync(stanza, msgId, awaitServerAck, ct).ConfigureAwait(false);
         if (!string.IsNullOrEmpty(errCode))
         {
             throw new InvalidOperationException($"Newsletter publish failed for '{msgId}': error={errCode} ({errText ?? "unknown"})");
@@ -130,7 +133,7 @@ public sealed class MessageSender
 
         string ownBare = (_credentials.Lid ?? _credentials.Pn)?.ToNonAdString() ?? channelBare.ToString();
         await PersistSentMetadataAsync(msgId, channelBare.ToString(), ownBare, message, messageSecret32: null, ct).ConfigureAwait(false);
-        return new SendMessageResult(msgId, channelBare.ToString(), TargetDeviceCount: 0, Phash: null);
+        return new SendMessageResult(msgId, channelBare.ToString(), TargetDeviceCount: 0, Phash: null, ackReceived);
     }
 
     public async Task<SendMessageResult> SendDmAsync(
@@ -265,7 +268,8 @@ public sealed class MessageSender
                 continue;
             }
 
-            bool isOwnCompanion = string.Equals(dev.User, ownBare.User, StringComparison.OrdinalIgnoreCase);
+            bool isOwnCompanion = string.Equals(dev.User, ownBare.User, StringComparison.OrdinalIgnoreCase)
+                && dev.Server == ownBare.Server;
             byte[] plaintext = isOwnCompanion ? paddedDsm : paddedDm;
             SignalEncryptedPayload enc = SignalCipher.Encrypt(session, plaintext, _credentials.IdentityKey, _credentials.RegistrationId);
             await _backend.Signal.SaveSessionAsync(dev.ToProtocolAddress(), session, ct).ConfigureAwait(false);
@@ -280,7 +284,8 @@ public sealed class MessageSender
 
         string stanzaType = MessageStanzas.ClassifyStanzaType(msgToSend);
         string? mediaType = MessageStanzas.ClassifyMediaType(msgToSend);
-        bool hideDecryptFail = MessageStanzas.ShouldHideDecryptFail(msgToSend, editAttribute);
+        string? resolvedEditAttr = ResolveEditAttribute(msgToSend, editAttribute);
+        bool hideDecryptFail = MessageStanzas.ShouldHideDecryptFail(msgToSend, resolvedEditAttr);
         Jid? peerRecipientPn = isSelfChat && toBare.IsLid() ? _credentials.Pn?.ToNonAd() : null;
         IReadOnlyList<Node>? resolvedExtraNodes = AppendInferredMetaIfAbsent(msgToSend, extraNodes);
         if ((resolvedExtraNodes is null || !resolvedExtraNodes.Any(n => string.Equals(n.Tag, "biz", StringComparison.Ordinal)))
@@ -315,7 +320,7 @@ public sealed class MessageSender
             hideDecryptFail,
             deviceIdentityBytes: anyPkmsg ? _credentials.AccountIdentityBytes : null,
             reportingToken: reportingToken,
-            editAttribute: editAttribute,
+            editAttribute: resolvedEditAttr,
             peerRecipientPn: peerRecipientPn,
             category: category,
             extraNodes: resolvedExtraNodes);
@@ -403,6 +408,7 @@ public sealed class MessageSender
             {
                 foreach (uint devId in list.DeviceIds)
                 {
+                    if (devId == 99) continue; // WAWebDBDeviceListFanout: exclude hosted devices from group fanout
                     allDevices.Add(user with { Device = (ushort)devId });
                 }
             }
@@ -495,7 +501,8 @@ public sealed class MessageSender
 
         string stanzaType = MessageStanzas.ClassifyStanzaType(msgToSend);
         string? mediaType = MessageStanzas.ClassifyMediaType(msgToSend);
-        bool hideDecryptFail = MessageStanzas.ShouldHideDecryptFail(msgToSend, editAttribute);
+        string? resolvedEditAttr = ResolveEditAttribute(msgToSend, editAttribute);
+        bool hideDecryptFail = MessageStanzas.ShouldHideDecryptFail(msgToSend, resolvedEditAttr);
         IReadOnlyList<Node>? resolvedExtraNodes = AppendInferredMetaIfAbsent(msgToSend, extraNodes);
 
         var combinedBotTargets = new List<Jid>();
@@ -543,12 +550,14 @@ public sealed class MessageSender
                 string effectiveEngagement = !string.IsNullOrEmpty(botEngagementType)
                     ? botEngagementType
                     : (memberBotUsers.Count > 0 ? "member" : "invoked");
+                bool isFeedback = msgToSend.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.BotFeedbackMessage;
                 Node botNode = MessageStanzas.BuildBotFanoutNode(
                     primaryBot,
                     botEnc.WireType,
                     botEnc.Bytes,
                     agentEngagementType: effectiveEngagement,
-                    mediaType: memberBotUsers.Count > 0 ? mediaType : null);
+                    mediaType: memberBotUsers.Count > 0 ? mediaType : null,
+                    isFeedback: isFeedback);
 
                 var withBot = new List<Node>((resolvedExtraNodes?.Count ?? 0) + 1);
                 if (resolvedExtraNodes is not null) withBot.AddRange(resolvedExtraNodes);
@@ -568,7 +577,7 @@ public sealed class MessageSender
             skdmTargets,
             deviceIdentityBytes: anyPkmsg ? _credentials.AccountIdentityBytes : null,
             reportingToken: reportingToken,
-            editAttribute: editAttribute,
+            editAttribute: resolvedEditAttr,
             addressingMode: addressingMode,
             extraNodes: resolvedExtraNodes);
 
@@ -624,6 +633,97 @@ public sealed class MessageSender
         string[]? mentions = mentionedJids?.Select(j => j.ToNonAdString()).ToArray();
         Message reply = RichMessageBuilders.BuildReplyText(text, quotedKey, quotedMessage, mentionedJids: mentions, mentionAll: mentionAll);
         return SendRichMessageAsync(toJid, reply, groupParticipants, messageId, awaitServerAck: awaitServerAck, ct: ct);
+    }
+
+    private MessageKey BuildTargetMessageKey(Jid toJid, string messageId, bool fromMe, string? participant)
+    {
+        var key = new MessageKey
+        {
+            RemoteJid = toJid.ToNonAdString(),
+            FromMe = fromMe,
+            Id = messageId
+        };
+        if (toJid.Server == Server.Group)
+        {
+            string? resolvedParticipant = !string.IsNullOrWhiteSpace(participant)
+                ? participant
+                : (fromMe ? GetOwnUserForAddressing(toJid).ToNonAdString() : null);
+            if (!string.IsNullOrWhiteSpace(resolvedParticipant))
+            {
+                key.Participant = resolvedParticipant;
+            }
+        }
+        return key;
+    }
+
+    public Task<SendMessageResult> SendReplyTextAsync(
+        Jid toJid,
+        string text,
+        string quotedMessageId,
+        bool quotedFromMe,
+        string? quotedParticipant = null,
+        string? quotedText = null,
+        IReadOnlyList<Jid>? groupParticipants = null,
+        string? messageId = null,
+        IReadOnlyList<Jid>? mentionedJids = null,
+        bool mentionAll = false,
+        bool awaitServerAck = false,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(quotedMessageId);
+        MessageKey quotedKey = BuildTargetMessageKey(toJid, quotedMessageId, quotedFromMe, quotedParticipant);
+        var quotedMessage = new Message
+        {
+            Conversation = quotedText ?? string.Empty
+        };
+        return SendReplyTextAsync(toJid, text, quotedKey, quotedMessage, groupParticipants, messageId, mentionedJids, mentionAll, awaitServerAck, ct);
+    }
+
+    public Task<SendMessageResult> SendReactionAsync(
+        Jid toJid,
+        string targetMessageId,
+        bool targetFromMe,
+        string emojiText,
+        string? targetParticipant = null,
+        IReadOnlyList<Jid>? groupParticipants = null,
+        bool awaitServerAck = false,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetMessageId);
+        MessageKey targetKey = BuildTargetMessageKey(toJid, targetMessageId, targetFromMe, targetParticipant);
+        return SendReactionAsync(toJid, targetKey, emojiText, encrypted: false, parentOriginalSenderJid: null, groupParticipants, awaitServerAck, ct);
+    }
+
+    public Task<SendMessageResult> SendTextEditAsync(
+        Jid toJid,
+        string originalMessageId,
+        bool originalFromMe,
+        string newText,
+        string? originalParticipant = null,
+        IReadOnlyList<Jid>? groupParticipants = null,
+        bool awaitServerAck = false,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(originalMessageId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newText);
+        MessageKey originalKey = BuildTargetMessageKey(toJid, originalMessageId, originalFromMe, originalParticipant);
+        var newContent = new Message { Conversation = newText };
+        return SendMessageEditAsync(toJid, originalKey, newContent, preferSecretEncrypted: false, originalParticipant, groupParticipants, awaitServerAck, ct);
+    }
+
+    public Task<SendMessageResult> SendRevokeAsync(
+        Jid toJid,
+        string targetMessageId,
+        bool targetFromMe,
+        string? targetParticipant = null,
+        bool isAdminRevoke = false,
+        IReadOnlyList<Jid>? groupParticipants = null,
+        bool awaitServerAck = false,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetMessageId);
+        MessageKey targetKey = BuildTargetMessageKey(toJid, targetMessageId, targetFromMe, targetParticipant);
+        return SendRevokeAsync(toJid, targetKey, isAdminRevoke, groupParticipants, awaitServerAck, ct);
     }
 
     public Task<SendMessageResult> SendReactionAsync(
@@ -837,6 +937,49 @@ public sealed class MessageSender
         long nowMs = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         Message resp = RichMessageBuilders.BuildEventResponse(eventKey, responseType, nowMs, entry.Secret, eventCreatorJid, responder, extraGuests);
         return await SendRichMessageAsync(toJid, resp, groupParticipants, awaitServerAck: awaitServerAck, ct: ct).ConfigureAwait(false);
+    }
+
+    public async Task<SendMessageResult> SendEventEditAsync(
+        Jid toJid,
+        MessageKey eventKey,
+        string name,
+        long startTimeSeconds,
+        string eventCreatorJid,
+        bool isCanceled = false,
+        bool isScheduleCall = false,
+        string? description = null,
+        long? endTimeSeconds = null,
+        string? locationName = null,
+        string? joinLink = null,
+        bool extraGuestsAllowed = true,
+        IReadOnlyList<Jid>? groupParticipants = null,
+        bool awaitServerAck = false,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(eventKey);
+        (byte[] Secret, long? Timestamp)? stored = await _backend.MsgSecrets.GetMsgSecretAsync(eventKey.Id, ct).ConfigureAwait(false);
+        if (stored is not { Secret.Length: 32 } entry)
+        {
+            throw new InvalidOperationException($"Event secret not found for '{eventKey.Id}'.");
+        }
+
+        string editor = GetOwnUserForAddressing(toJid).ToNonAdString();
+        long nowMs = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        var editedEvent = new Message.Types.EventMessage
+        {
+            Name = name,
+            StartTime = startTimeSeconds,
+            ExtraGuestsAllowed = extraGuestsAllowed,
+            IsScheduleCall = isScheduleCall,
+            IsCanceled = isCanceled
+        };
+        if (!string.IsNullOrEmpty(description)) editedEvent.Description = description;
+        if (endTimeSeconds is long et && et > 0) editedEvent.EndTime = et;
+        if (!string.IsNullOrEmpty(joinLink)) editedEvent.JoinLink = joinLink;
+        if (!string.IsNullOrEmpty(locationName)) editedEvent.Location = new Message.Types.LocationMessage { Name = locationName };
+
+        Message msg = RichMessageBuilders.BuildEventEdit(eventKey, editedEvent, nowMs, entry.Secret, eventCreatorJid, editor);
+        return await SendRichMessageAsync(toJid, msg, groupParticipants, awaitServerAck: awaitServerAck, ct: ct).ConfigureAwait(false);
     }
 
     public Task<SendMessageResult> SendContactAsync(
@@ -1084,6 +1227,26 @@ public sealed class MessageSender
             ? await LinkPreviewFetcher.FetchAsync(_httpClient, text, ct).ConfigureAwait(false)
             : null;
 
+        UploadedMediaResult? hqUpload = null;
+        long? hqMediaKeyTimestampMs = null;
+        if (preview is { HqThumbnailBytes.Length: > 0 } && _mediaTransfer is not null)
+        {
+            try
+            {
+                hqMediaKeyTimestampMs = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+                hqUpload = await _mediaTransfer.UploadAsync(
+                    preview.HqThumbnailBytes,
+                    WaMediaType.LinkThumbnail,
+                    checkResumeIfLarge: false,
+                    ct: ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Fall back to inline low-res thumbnail if HQ MMS upload fails.
+                hqUpload = null;
+            }
+        }
+
         ContextInfo? quoteCtx = RichMessageBuilders.BuildQuoteContextInfo(quotedKey, quotedMessage);
         string[]? mentions = mentionedJids?.Select(j => j.ToNonAdString()).ToArray();
 
@@ -1091,13 +1254,22 @@ public sealed class MessageSender
             ? RichMessageBuilders.BuildLinkPreviewText(
                 text,
                 preview.MatchedUrl,
-                preview.CanonicalUrl,
+                canonicalUrl: null,
                 preview.Title,
                 preview.Description,
                 preview.ThumbnailBytes,
                 quoteCtx,
                 mentions,
-                mentionAll)
+                mentionAll,
+                previewType: preview.IsVideo ? Message.Types.ExtendedTextMessage.Types.PreviewType.Video : null,
+                thumbnailDirectPath: hqUpload?.DirectPath,
+                thumbnailSha256: hqUpload?.FileSha256,
+                thumbnailEncSha256: hqUpload?.FileEncSha256,
+                mediaKey: hqUpload?.MediaKey32,
+                mediaKeyTimestamp: hqUpload is not null ? hqMediaKeyTimestampMs : null,
+                thumbnailWidth: hqUpload is not null ? preview.HqThumbnailWidth : null,
+                thumbnailHeight: hqUpload is not null ? preview.HqThumbnailHeight : null,
+                doNotPlayInline: preview.IsVideo ? false : null)
             : (quotedKey is not null && quotedMessage is not null
                 ? RichMessageBuilders.BuildReplyText(text, quotedKey, quotedMessage, mentionedJids: mentions, mentionAll: mentionAll)
                 : (mentions is { Length: > 0 } || mentionAll
@@ -1143,23 +1315,58 @@ public sealed class MessageSender
         IReadOnlyList<Jid>? groupParticipants = null,
         string? messageId = null,
         bool awaitServerAck = false,
+        string? joinLink = null,
         CancellationToken ct = default)
     {
-        Message msg = RichMessageBuilders.BuildScheduledCallCreation(scheduledTimestampMs, callType, title);
+        Message msg = RichMessageBuilders.BuildScheduledCallEvent(scheduledTimestampMs, callType, title, joinLink);
         return SendRichMessageAsync(toJid, msg, groupParticipants, messageId, awaitServerAck: awaitServerAck, ct: ct);
     }
 
-    public Task<SendMessageResult> EditScheduledCallAsync(
+    public async Task<SendMessageResult> EditScheduledCallAsync(
         Jid toJid,
         MessageKey callKey,
         Message.Types.ScheduledCallEditMessage.Types.EditType editType = Message.Types.ScheduledCallEditMessage.Types.EditType.Cancel,
         IReadOnlyList<Jid>? groupParticipants = null,
         string? messageId = null,
         bool awaitServerAck = false,
+        string? title = null,
+        long? scheduledTimestampMs = null,
+        string? joinLink = null,
+        string? eventCreatorJid = null,
         CancellationToken ct = default)
     {
-        Message msg = RichMessageBuilders.BuildScheduledCallEdit(callKey, editType);
-        return SendRichMessageAsync(toJid, msg, groupParticipants, messageId, awaitServerAck: awaitServerAck, ct: ct);
+        ArgumentNullException.ThrowIfNull(callKey);
+        (byte[] Secret, long? Timestamp)? stored = await _backend.MsgSecrets.GetMsgSecretAsync(callKey.Id, ct).ConfigureAwait(false);
+        if (stored is { Secret.Length: 32 } entry)
+        {
+            MessageRecord? existing = await _backend.History.GetMessageByIdAsync(callKey.Id, callKey.RemoteJid, ct).ConfigureAwait(false);
+            string resolvedTitle = !string.IsNullOrWhiteSpace(title)
+                ? title
+                : (!string.IsNullOrWhiteSpace(existing?.Text) ? existing.Text : "Scheduled call");
+            long rawTs = scheduledTimestampMs ?? entry.Timestamp ?? _timeProvider.GetUtcNow().ToUnixTimeSeconds();
+            long startSec = rawTs > 10_000_000_000L ? rawTs / 1000 : rawTs;
+            string creator = !string.IsNullOrWhiteSpace(eventCreatorJid)
+                ? eventCreatorJid
+                : (!string.IsNullOrWhiteSpace(existing?.SenderJid) ? existing.SenderJid : GetOwnUserForAddressing(toJid).ToNonAdString());
+            string editor = GetOwnUserForAddressing(toJid).ToNonAdString();
+            long nowMs = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+
+            var editedEvent = new Message.Types.EventMessage
+            {
+                Name = resolvedTitle,
+                StartTime = startSec,
+                IsScheduleCall = true,
+                IsCanceled = editType == Message.Types.ScheduledCallEditMessage.Types.EditType.Cancel,
+                ExtraGuestsAllowed = true
+            };
+            if (!string.IsNullOrEmpty(joinLink)) editedEvent.JoinLink = joinLink;
+
+            Message msg = RichMessageBuilders.BuildEventEdit(callKey, editedEvent, nowMs, entry.Secret, creator, editor);
+            return await SendRichMessageAsync(toJid, msg, groupParticipants, messageId, awaitServerAck: awaitServerAck, ct: ct).ConfigureAwait(false);
+        }
+
+        Message legacy = RichMessageBuilders.BuildScheduledCallEdit(callKey, editType);
+        return await SendRichMessageAsync(toJid, legacy, groupParticipants, messageId, awaitServerAck: awaitServerAck, ct: ct).ConfigureAwait(false);
     }
 
     public Task<SendMessageResult> SendSharePhoneNumberNotificationAsync(
@@ -1260,6 +1467,60 @@ public sealed class MessageSender
             ct: ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Requests missing AppState (<c>syncd</c>) encryption keys from the primary phone (peer device)
+    /// via <c>ProtocolMessageType.AppStateSyncKeyRequest</c>.
+    /// </summary>
+    public async Task<SendMessageResult> RequestAppStateSyncKeysAsync(
+        IReadOnlyList<byte[]> keyIds,
+        string? messageId = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(keyIds);
+        if (keyIds.Count == 0)
+        {
+            throw new ArgumentException("At least one AppState key ID is required.", nameof(keyIds));
+        }
+
+        Jid ownPeerTarget = _credentials.Lid?.ToNonAd()
+            ?? _credentials.Pn?.ToNonAd()
+            ?? throw new InvalidOperationException("Device credentials have neither LID nor PN assigned.");
+
+        var keyRequest = new Message.Types.AppStateSyncKeyRequest();
+        foreach (byte[] keyId in keyIds)
+        {
+            if (keyId is { Length: > 0 })
+            {
+                keyRequest.KeyIds.Add(new Message.Types.AppStateSyncKeyId
+                {
+                    KeyId = ByteString.CopyFrom(keyId)
+                });
+            }
+        }
+
+        if (keyRequest.KeyIds.Count == 0)
+        {
+            throw new ArgumentException("At least one non-empty AppState key ID is required.", nameof(keyIds));
+        }
+
+        var msg = new Message
+        {
+            ProtocolMessage = new Message.Types.ProtocolMessage
+            {
+                Type = Message.Types.ProtocolMessage.Types.Type.AppStateSyncKeyRequest,
+                AppStateSyncKeyRequest = keyRequest
+            }
+        };
+
+        return await SendDmAsync(
+            ownPeerTarget,
+            msg,
+            messageId: messageId,
+            includeReportingToken: false,
+            category: "peer",
+            ct: ct).ConfigureAwait(false);
+    }
+
     public bool TryResolveMessageAck(Node ackNode)
     {
         ArgumentNullException.ThrowIfNull(ackNode);
@@ -1328,6 +1589,7 @@ public sealed class MessageSender
             {
                 foreach (uint devId in list.DeviceIds)
                 {
+                    if (devId == 99) continue; // WAWebDBDeviceListFanout: exclude hosted devices from group fanout
                     Jid d = u with { Device = (ushort)devId };
                     if (!string.Equals(d.ToString(), ownFullStr, StringComparison.OrdinalIgnoreCase))
                     {
@@ -1362,7 +1624,8 @@ public sealed class MessageSender
                 continue;
             }
 
-            bool isOwnCompanion = string.Equals(dev.User, ownBare.User, StringComparison.OrdinalIgnoreCase);
+            bool isOwnCompanion = string.Equals(dev.User, ownBare.User, StringComparison.OrdinalIgnoreCase)
+                && dev.Server == ownBare.Server;
             byte[] plaintext = isOwnCompanion ? paddedDsm : paddedDm;
             SignalEncryptedPayload enc = SignalCipher.Encrypt(session, plaintext, _credentials.IdentityKey, _credentials.RegistrationId);
             await _backend.Signal.SaveSessionAsync(dev.ToProtocolAddress(), session, ct).ConfigureAwait(false);
@@ -1450,7 +1713,7 @@ public sealed class MessageSender
         }
     }
 
-    private async Task<(bool AckReceived, string? ErrorCode, string? ErrorText)> SendWithOptionalAckWaitAsync(
+    internal async Task<(bool AckReceived, string? ErrorCode, string? ErrorText)> SendWithOptionalAckWaitAsync(
         Node stanza,
         string msgId,
         bool awaitServerAck,
@@ -1487,6 +1750,54 @@ public sealed class MessageSender
         {
             _ackWaiters.TryRemove(msgId, out _);
         }
+    }
+
+    private static string? ResolveEditAttribute(Message message, string? explicitEditAttribute)
+    {
+        if (!string.IsNullOrEmpty(explicitEditAttribute))
+        {
+            return explicitEditAttribute;
+        }
+
+        Message inner = MessageStanzas.UnwrapClassificationMessage(message);
+        if (inner.ProtocolMessage is { } pm)
+        {
+            return pm.Type switch
+            {
+                Message.Types.ProtocolMessage.Types.Type.Revoke => RichMessageBuilders.EditAttrSenderRevoke,
+                Message.Types.ProtocolMessage.Types.Type.MessageEdit => RichMessageBuilders.EditAttrMessageEdit,
+                Message.Types.ProtocolMessage.Types.Type.MessageUnschedule => RichMessageBuilders.EditAttrSenderRevoke,
+                _ => null
+            };
+        }
+
+        if (inner.SecretEncryptedMessage is { } sec)
+        {
+            return sec.SecretEncType switch
+            {
+                Message.Types.SecretEncryptedMessage.Types.SecretEncType.EventEdit => RichMessageBuilders.EditAttrMessageEdit,
+                Message.Types.SecretEncryptedMessage.Types.SecretEncType.MessageEdit => RichMessageBuilders.EditAttrMessageEdit,
+                Message.Types.SecretEncryptedMessage.Types.SecretEncType.PollEdit => RichMessageBuilders.EditAttrMessageEdit,
+                _ => null
+            };
+        }
+
+        if (inner.ReactionMessage is { } rx && string.IsNullOrEmpty(rx.Text))
+        {
+            return RichMessageBuilders.EditAttrSenderRevoke;
+        }
+
+        if (inner.KeepInChatMessage is { Key.FromMe: true, KeepType: KeepType.UndoKeepForAll })
+        {
+            return RichMessageBuilders.EditAttrSenderRevoke;
+        }
+
+        if (inner.PinInChatMessage is not null)
+        {
+            return RichMessageBuilders.EditAttrPinInChat;
+        }
+
+        return null;
     }
 
     private static IReadOnlyList<Node>? AppendInferredMetaIfAbsent(Message message, IReadOnlyList<Node>? extraNodes)
@@ -1547,7 +1858,7 @@ public sealed class MessageSender
         }
         if (inner.ReactionMessage is { Key.Id.Length: > 0 } rx)
         {
-            await _backend.History.UpsertMessageReactionAsync(chatBare, rx.Key.Id, ownBare, rx.Text ?? string.Empty, ct).ConfigureAwait(false);
+            await _backend.History.UpsertMessageReactionAsync(chatBare, rx.Key.Id, ownBare, rx.Text ?? string.Empty, fromMe: true, ts, ct).ConfigureAwait(false);
             return;
         }
         if (inner.EncReactionMessage is not null

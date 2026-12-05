@@ -195,6 +195,11 @@ public static class SignalCipher
             return (plaintext, existingSession);
         }
 
+        if (pkmsg.PreKeyId.HasValue && localOneTimePreKey is null)
+        {
+            throw new CryptographicException($"PreKeySignalMessage requires one-time pre-key {pkmsg.PreKeyId.Value}, but none was provided.");
+        }
+
         // Responder X3DH:
         // DH1 = DH(SPK_B, IK_A), DH2 = DH(IK_B, EK_A), DH3 = DH(SPK_B, EK_A), DH4 = DH(OPK_B, EK_A)
         byte[] dh1 = Curve25519.CalculateSharedSecret(localSignedPreKey.PrivateKey, pkmsg.IdentityKey);
@@ -377,7 +382,7 @@ public static class SignalCipher
             Index = 0
         };
 
-        if (session.ReceiverChains.Count >= SignalSession.MaxReceiverChains)
+        while (session.ReceiverChains.Count >= SignalSession.MaxReceiverChains)
         {
             session.ReceiverChains.RemoveAt(0);
         }

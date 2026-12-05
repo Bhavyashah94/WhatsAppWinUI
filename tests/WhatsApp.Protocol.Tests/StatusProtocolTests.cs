@@ -35,7 +35,8 @@ public sealed class StatusProtocolTests
         Message imageStatus = StatusStanzas.BuildImageStatus("/v/img", "image/jpeg", new byte[32], new byte[32], new byte[32], 1024, 1700000000, caption: "Pic");
         Message videoStatus = StatusStanzas.BuildVideoStatus("/v/vid", "video/mp4", new byte[32], new byte[32], new byte[32], 2048, 1700000000, 15, caption: "Clip");
         Message musicStatus = StatusStanzas.BuildMusicStatus("Starlight", "Muse", "https://song.uri", "https://art.uri", (int)Message.Types.MusicMessage.Types.MusicMessageStyle.Vinyl);
-        Message revokeStatus = StatusStanzas.BuildStatusRevoke("MSG-STATUS-1");
+        Message revokeStatus = StatusStanzas.BuildStatusRevoke("MSG-STATUS-1", ownLid);
+        Assert.AreEqual("100000000000001@lid", revokeStatus.ProtocolMessage.Key.Participant);
         Message rxStatus = new()
         {
             ReactionMessage = new Message.Types.ReactionMessage
@@ -79,7 +80,7 @@ public sealed class StatusProtocolTests
         Assert.IsNull(participants[1].GetChild("enc")); // bare audience entry
         Assert.AreEqual("100000000000001@lid", participants[2].GetAttr("jid"));
 
-        // Revoke stanza omits <meta status_setting> and avoids server 479 SmaxInvalid
+        // Revoke stanza omits <meta status_setting>, includes edit="7", and avoids server 479 SmaxInvalid
         Node revokeStanza = StatusStanzas.BuildStatusBroadcastStanza(
             "ST-REVOKE-1",
             audience,
@@ -87,6 +88,16 @@ public sealed class StatusProtocolTests
             [4, 5, 6],
             privacy: StatusPrivacySetting.AllowList);
         Assert.IsNull(revokeStanza.GetChild("meta"));
+        Assert.AreEqual("7", revokeStanza.GetAttr("edit"));
+        Assert.IsNull(postStanza.GetAttr("edit"));
+
+        // Empty audience + no SKDM targets omits <participants>
+        Node emptyParticipantsStanza = StatusStanzas.BuildStatusBroadcastStanza(
+            "ST-EMPTY-1",
+            Array.Empty<Jid>(),
+            textStatus,
+            [1, 2, 3]);
+        Assert.IsNull(emptyParticipantsStanza.GetChild("participants"));
     }
 
     [TestMethod]

@@ -131,6 +131,78 @@ public sealed class UsyncProfileAndNotificationProtocolTests
     }
 
     [TestMethod]
+    public void UsyncProtocol_TextStatus_Feature_BotWithoutPersona_EmptyDeviceHash_And_BytesUsername()
+    {
+        // Feature flag without feature list throws
+        Assert.ThrowsException<ArgumentException>(() => UsyncProtocol.BuildQuery(
+            "iq-f1",
+            "sid-f1",
+            UsyncMode.Query,
+            UsyncContext.Interactive,
+            UsyncProtocolSet.Feature,
+            [new UsyncUserSpec { Jid = Jid.Pn("15551230000") }]));
+
+        // Bot without PersonaId emits <bot><profile/></bot>; empty DeviceHash omits <devices/>
+        Node req = UsyncProtocol.BuildQuery(
+            "iq-f2",
+            "sid-f2",
+            UsyncMode.Query,
+            UsyncContext.Interactive,
+            UsyncProtocolSet.Bot | UsyncProtocolSet.Devices | UsyncProtocolSet.TextStatus | UsyncProtocolSet.Feature,
+            [new UsyncUserSpec { Jid = Jid.Pn("15551230000"), DeviceHash = string.Empty }],
+            features: ["encrypt", "voip"]);
+
+        Node? userReq = req.GetChild("usync")?.GetChild("list")?.GetChild("user");
+        Assert.IsNotNull(userReq);
+        Assert.IsNull(userReq.GetChild("devices"));
+        Node? botProfileReq = userReq.GetChild("bot")?.GetChild("profile");
+        Assert.IsNotNull(botProfileReq);
+        Assert.IsNull(botProfileReq.GetAttr("persona_id"));
+
+        // ParseResponse handles <text_status>, <feature>, and BytesContent <username>
+        Node resp = new("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+        {
+            new("usync", new Node[]
+            {
+                new("list", new Node[]
+                {
+                    new("user", new Dictionary<string, NodeValue> { ["jid"] = Jid.Pn("15551230000") }, new Node[]
+                    {
+                        new("text_status", new Dictionary<string, NodeValue>
+                        {
+                            ["text"] = "At work",
+                            ["ephemeral_duration_sec"] = "3600",
+                            ["last_update_time"] = "1700000000"
+                        }, new Node[]
+                        {
+                            new("emoji", new Dictionary<string, NodeValue> { ["content"] = "💼" })
+                        }),
+                        new("feature", new Node[]
+                        {
+                            new("encrypt", new Dictionary<string, NodeValue> { ["value"] = "true" }),
+                            new("voip", new Dictionary<string, NodeValue> { ["value"] = "false" })
+                        }),
+                        new("username", System.Text.Encoding.UTF8.GetBytes("alice_bytes"))
+                    })
+                })
+            })
+        });
+
+        UsyncResponse parsed = UsyncProtocol.ParseResponse(resp);
+        Assert.AreEqual(1, parsed.Users.Count);
+        UsyncUserResult u = parsed.Users[0];
+        Assert.AreEqual("alice_bytes", u.Username);
+        Assert.IsNotNull(u.TextStatus);
+        Assert.AreEqual("At work", u.TextStatus.Text);
+        Assert.AreEqual("💼", u.TextStatus.Emoji);
+        Assert.AreEqual(3600, u.TextStatus.EphemeralDurationSeconds);
+        Assert.AreEqual("1700000000", u.TextStatus.LastUpdateTime);
+        Assert.IsNotNull(u.Features);
+        Assert.AreEqual("true", u.Features["encrypt"]);
+        Assert.AreEqual("false", u.Features["voip"]);
+    }
+
+    [TestMethod]
     public void ProfilePictureIq_HandlesStandard_Cover_Community_And_Errors()
     {
         byte[] tc = [1, 2, 3, 4];
@@ -150,9 +222,23 @@ public sealed class UsyncProfileAndNotificationProtocolTests
         Assert.AreEqual("640", picNode.GetAttr("size"));
         Assert.IsNotNull(picNode.GetChild("tctoken"));
 
-        Node commIq = ProfilePictureIq.BuildGet("pic-c1", new Jid("1203630001", Server.Group), ProfilePictureType.Preview, isCommunity: true);
+        Node commIq = ProfilePictureIq.BuildGet("pic-c1", new Jid("1203630001", Server.Group), ProfilePictureType.Preview, size: 96, isCommunity: true);
         Assert.AreEqual("w:g2", commIq.GetAttr("xmlns"));
+        Assert.AreEqual("1203630001@g.us", commIq.GetAttr("to"));
+        Assert.AreEqual("96", commIq.GetChild("pictures")?.GetAttr("size"));
         Assert.AreEqual("1203630001@g.us", commIq.GetChild("pictures")?.GetChild("picture")?.GetAttr("parent_group_jid"));
+        Assert.IsNull(commIq.GetChild("pictures")?.GetChild("picture")?.GetAttr("size"));
+
+        Node subIq = ProfilePictureIq.BuildGet(
+            "pic-c2",
+            new Jid("1203630002", Server.Group),
+            ProfilePictureType.Preview,
+            isCommunity: true,
+            parentGroupJid: new Jid("1203630001", Server.Group));
+        Assert.AreEqual("w:g2", subIq.GetAttr("xmlns"));
+        Assert.AreEqual("1203630001@g.us", subIq.GetAttr("to"));
+        Assert.AreEqual("1203630002@g.us", subIq.GetChild("pictures")?.GetChild("picture")?.GetAttr("sub_group_jid"));
+        Assert.IsNull(subIq.GetChild("pictures")?.GetChild("picture")?.GetAttr("parent_group_jid"));
 
         Node okResp = new("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
         {
@@ -185,6 +271,18 @@ public sealed class UsyncProfileAndNotificationProtocolTests
         var ex = Assert.ThrowsException<ProfilePictureIqException>(() => ProfilePictureIq.ParseGetResponse(rateLimit));
         Assert.AreEqual(429, ex.Code);
         Assert.AreEqual(60, ex.BackoffSeconds);
+
+        // Canonical WASmaxProfilePictureGetRPC places <error> directly under <iq type="error">.
+        Node iqNotFound = new("iq", new Dictionary<string, NodeValue> { ["type"] = "error" }, new Node[] { new("error", new Dictionary<string, NodeValue> { ["code"] = "404", ["text"] = "item-not-found" }) });
+        Assert.AreEqual(ProfilePictureLookupStatus.NotFound, ProfilePictureIq.ParseGetResponse(iqNotFound, hadExistingId: true).Status);
+
+        Node iqUnauth = new("iq", new Dictionary<string, NodeValue> { ["type"] = "error" }, new Node[] { new("error", new Dictionary<string, NodeValue> { ["code"] = "401", ["text"] = "not-authorized" }) });
+        Assert.AreEqual(ProfilePictureLookupStatus.NotAuthorized, ProfilePictureIq.ParseGetResponse(iqUnauth, hadExistingId: true).Status);
+
+        Node iqRateLimit = new("iq", new Dictionary<string, NodeValue> { ["type"] = "error" }, new Node[] { new("error", new Dictionary<string, NodeValue> { ["code"] = "429", ["backoff"] = "30", ["text"] = "rate-overlimit" }) });
+        var iqEx = Assert.ThrowsException<ProfilePictureIqException>(() => ProfilePictureIq.ParseGetResponse(iqRateLimit, hadExistingId: true));
+        Assert.AreEqual(429, iqEx.Code);
+        Assert.AreEqual(30, iqEx.BackoffSeconds);
     }
 
     [TestMethod]
@@ -286,5 +384,109 @@ public sealed class UsyncProfileAndNotificationProtocolTests
         ParsedGroupNotification? dirtyParsed = NotificationStanzas.ParseGroupNotification(grpDirty);
         Assert.IsTrue(dirtyParsed?.IsDirtyNotification);
         Assert.AreEqual("120363001@g.us", dirtyParsed!.DirtyGroupJids[0].ToString());
+    }
+
+    [TestMethod]
+    public void NotificationStanzas_ParsesGroupCreate_MembershipRequests_EmptyAccountSyncDevices_AndContactsAddSync()
+    {
+        Jid groupJid = Jid.Parse("120363000000000999@g.us");
+        Jid memberLid = Jid.Parse("100000000000009@lid");
+        Jid memberPn = Jid.Pn("15550009999");
+
+        // <create><group subject="..."><participant .../></group></create>
+        Node createNotif = new("notification", new Dictionary<string, NodeValue>
+        {
+            ["type"] = "w:gp2",
+            ["from"] = groupJid,
+            ["t"] = "1700000000"
+        }, new Node[]
+        {
+            new("create", new Node[]
+            {
+                new("group", new Dictionary<string, NodeValue> { ["subject"] = "Created Group" }, new Node[]
+                {
+                    new("participant", new Dictionary<string, NodeValue> { ["jid"] = memberLid, ["phone_number"] = memberPn })
+                })
+            })
+        });
+        ParsedGroupNotification? createParsed = NotificationStanzas.ParseGroupNotification(createNotif);
+        Assert.IsNotNull(createParsed);
+        Assert.AreEqual("create", createParsed.Action);
+        Assert.AreEqual("Created Group", createParsed.Subject);
+        Assert.AreEqual(1, createParsed.ParticipantJids.Count);
+        Assert.AreEqual(memberLid, createParsed.ParticipantJids[0]);
+        Assert.AreEqual(memberPn, createParsed.ParticipantPnJids[0]);
+
+        // <created_membership_requests><requested_user .../></created_membership_requests> and new toggle tags
+        Node reqNotif = new("notification", new Dictionary<string, NodeValue>
+        {
+            ["type"] = "w:gp2",
+            ["from"] = groupJid,
+            ["t"] = "1700000001"
+        }, new Node[]
+        {
+            new("created_membership_requests", new Node[]
+            {
+                new("requested_user", new Dictionary<string, NodeValue> { ["jid"] = memberLid, ["phone_number"] = memberPn })
+            }),
+            new("suspended"),
+            new("unsuspended"),
+            new("allow_non_admin_sub_group_creation"),
+            new("not_allow_non_admin_sub_group_creation"),
+            new("group_safety_check")
+        });
+        ParsedGroupNotification? reqParsed = NotificationStanzas.ParseGroupNotification(reqNotif);
+        Assert.IsNotNull(reqParsed);
+        Assert.AreEqual(memberLid, reqParsed.Actions![0].ParticipantJids[0]);
+        Assert.AreEqual(true, reqParsed.Actions[1].ToggleValue);
+        Assert.AreEqual(false, reqParsed.Actions[2].ToggleValue);
+        Assert.AreEqual(true, reqParsed.Actions[3].ToggleValue);
+        Assert.AreEqual(false, reqParsed.Actions[4].ToggleValue);
+        Assert.AreEqual(true, reqParsed.Actions[5].ToggleValue);
+
+        // Account sync with empty <devices> returns Devices == null (WAWebHandleAccountSyncNotification)
+        Node emptyDevicesSync = new("notification", new Dictionary<string, NodeValue>
+        {
+            ["type"] = "account_sync",
+            ["from"] = Jid.Pn("15550001111"),
+            ["t"] = "1700000002"
+        }, new Node[]
+        {
+            new("devices", new Node[]
+            {
+                new("key-index-list", new Dictionary<string, NodeValue> { ["ts"] = "1700000002" })
+            })
+        });
+        ParsedAccountSyncNotification? syncParsed = NotificationStanzas.ParseAccountSyncNotification(emptyDevicesSync);
+        Assert.IsNotNull(syncParsed);
+        Assert.IsNull(syncParsed.Devices);
+
+        // Contacts <add> and <sync>
+        Node contactsAdd = new("notification", new Dictionary<string, NodeValue>
+        {
+            ["type"] = "contacts",
+            ["from"] = StanzaBuilder.ServerPn,
+            ["t"] = "1700000003"
+        }, new Node[]
+        {
+            new("add", new byte[] { 1, 2, 3, 4 })
+        });
+        ParsedContactsNotification? addParsed = NotificationStanzas.ParseContactsNotification(contactsAdd);
+        Assert.IsNotNull(addParsed);
+        Assert.AreEqual("add", addParsed.Action);
+        Assert.AreEqual(Convert.ToBase64String(new byte[] { 1, 2, 3, 4 }), addParsed.ContactHash);
+
+        Node contactsSync = new("notification", new Dictionary<string, NodeValue>
+        {
+            ["type"] = "contacts",
+            ["from"] = StanzaBuilder.ServerPn,
+            ["t"] = "1700000004"
+        }, new Node[]
+        {
+            new("sync", new Dictionary<string, NodeValue> { ["after"] = "1700000000" })
+        });
+        ParsedContactsNotification? contactsSyncParsed = NotificationStanzas.ParseContactsNotification(contactsSync);
+        Assert.IsNotNull(contactsSyncParsed);
+        Assert.AreEqual("sync", contactsSyncParsed.Action);
     }
 }

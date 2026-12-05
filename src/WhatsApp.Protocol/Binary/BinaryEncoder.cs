@@ -179,6 +179,15 @@ public class BinaryEncoder
             return;
         }
 
+        if (jid.Server == Server.Messenger && !string.IsNullOrEmpty(jid.User))
+        {
+            WriteU8(Constants.FbJid);
+            WriteString(jid.User);
+            WriteU16Be(jid.Device);
+            WriteString("msgr");
+            return;
+        }
+
         if (jid.Device > 0 && jid.Server.SupportsAdJid())
         {
             if (jid.Device > 255)
@@ -211,9 +220,9 @@ public class BinaryEncoder
         public readonly string User;
         public readonly string ServerString;
         public readonly Server? Server;
-        public readonly byte? Device;
+        public readonly ushort? Device;
 
-        public JidMeta(string user, string serverString, Server? server, byte? device)
+        public JidMeta(string user, string serverString, Server? server, ushort? device)
         {
             User = user;
             ServerString = serverString;
@@ -231,11 +240,11 @@ public class BinaryEncoder
         string serverStr = input[(sepIdx + 1)..];
         string userCombined = input[..sepIdx];
 
-        byte? device = null;
+        ushort? device = null;
         string userAgent = userCombined;
 
         int colonIdx = userCombined.IndexOf(':');
-        if (colonIdx >= 0 && byte.TryParse(userCombined[(colonIdx + 1)..], out byte parsedDevice))
+        if (colonIdx >= 0 && ushort.TryParse(userCombined[(colonIdx + 1)..], out ushort parsedDevice))
         {
             userAgent = userCombined[..colonIdx];
             device = parsedDevice;
@@ -263,7 +272,14 @@ public class BinaryEncoder
             }
         }
 
-        if (serverKind.HasValue && !serverKind.Value.SupportsAdJid())
+        if (serverKind.Value.SupportsAdJid())
+        {
+            if (device > 255)
+            {
+                return false;
+            }
+        }
+        else if (serverKind.Value != Server.Messenger)
         {
             device = null;
         }
@@ -277,11 +293,20 @@ public class BinaryEncoder
 
     private void WriteJidFromMeta(JidMeta meta)
     {
-        if (meta.Device.HasValue && meta.Server.HasValue)
+        if (meta.Server == Server.Messenger && !string.IsNullOrEmpty(meta.User))
+        {
+            WriteU8(Constants.FbJid);
+            WriteString(meta.User);
+            WriteU16Be(meta.Device ?? 0);
+            WriteString("msgr");
+            return;
+        }
+
+        if (meta.Device.HasValue && meta.Device.Value > 0 && meta.Server.HasValue)
         {
             WriteU8(Constants.AdJid);
             WriteU8(meta.Server.Value.ToDomainType());
-            WriteU8(meta.Device.Value);
+            WriteU8((byte)meta.Device.Value);
             WriteString(meta.User);
         }
         else

@@ -4,7 +4,7 @@ namespace WhatsApp.Protocol.Signal;
 
 /// <summary>
 /// WhatsApp PreKeySignalMessage wire format.
-/// Prefix: (version << 4) | 3  (typically 0x33 for v3)
+/// Prefix: (version &lt;&lt; 4) | version  (0x33 for v3, 0x44 for v4 PQXDH)
 /// Protobuf fields:
 /// 1: uint32 pre_key_id (optional)
 /// 2: bytes base_key (32 or 33 bytes with 0x05 prefix)
@@ -12,6 +12,8 @@ namespace WhatsApp.Protocol.Signal;
 /// 4: bytes message (inner SignalMessage bytes)
 /// 5: uint32 registration_id
 /// 6: uint32 signed_pre_key_id
+/// 7: uint32 kyber_pre_key_id (optional, PQXDH)
+/// 8: bytes kyber_ciphertext (optional, PQXDH)
 /// </summary>
 public sealed class PreKeySignalMessage
 {
@@ -22,10 +24,12 @@ public sealed class PreKeySignalMessage
     public byte[] MessageBytes { get; set; } = Array.Empty<byte>();
     public uint RegistrationId { get; set; }
     public uint SignedPreKeyId { get; set; }
+    public uint? KyberPreKeyId { get; set; }
+    public byte[]? KyberCiphertext { get; set; }
 
     public static PreKeySignalMessage Parse(byte[] data)
     {
-        if (data.Length < 1)
+        if (data is null || data.Length < 1)
             throw new ArgumentException("PreKeySignalMessage is empty", nameof(data));
 
         byte versionByte = data[0];
@@ -35,6 +39,11 @@ public sealed class PreKeySignalMessage
 
         var msg = new PreKeySignalMessage { Version = version };
         var cis = new CodedInputStream(data, 1, data.Length - 1);
+        bool hasBaseKey = false;
+        bool hasIdentityKey = false;
+        bool hasMessage = false;
+        bool hasRegistrationId = false;
+        bool hasSignedPreKeyId = false;
         uint tag;
         while ((tag = cis.ReadTag()) != 0)
         {
@@ -46,31 +55,46 @@ public sealed class PreKeySignalMessage
                     break;
                 case 2:
                     msg.BaseKey = StripKeyPrefix(cis.ReadBytes().ToByteArray());
+                    hasBaseKey = true;
                     break;
                 case 3:
                     msg.IdentityKey = StripKeyPrefix(cis.ReadBytes().ToByteArray());
+                    hasIdentityKey = true;
                     break;
                 case 4:
                     msg.MessageBytes = cis.ReadBytes().ToByteArray();
+                    hasMessage = true;
                     break;
                 case 5:
                     msg.RegistrationId = cis.ReadUInt32();
+                    hasRegistrationId = true;
                     break;
                 case 6:
                     msg.SignedPreKeyId = cis.ReadUInt32();
+                    hasSignedPreKeyId = true;
+                    break;
+                case 7:
+                    msg.KyberPreKeyId = cis.ReadUInt32();
+                    break;
+                case 8:
+                    msg.KyberCiphertext = cis.ReadBytes().ToByteArray();
                     break;
                 default:
                     cis.SkipLastField();
                     break;
             }
         }
+
+        if (!hasBaseKey || !hasIdentityKey || !hasMessage || !hasRegistrationId || !hasSignedPreKeyId)
+            throw new InvalidDataException("PreKeySignalMessage is missing required protobuf fields.");
+
         return msg;
     }
 
     public byte[] Serialize()
     {
         using var ms = new MemoryStream();
-        ms.WriteByte((byte)((Version << 4) | 3));
+        ms.WriteByte((byte)((Version << 4) | Version));
         var cos = new CodedOutputStream(ms);
 
         if (PreKeyId.HasValue)
@@ -93,6 +117,18 @@ public sealed class PreKeySignalMessage
 
         cos.WriteTag(6, WireFormat.WireType.Varint);
         cos.WriteUInt32(SignedPreKeyId);
+
+        if (KyberPreKeyId.HasValue)
+        {
+            cos.WriteTag(7, WireFormat.WireType.Varint);
+            cos.WriteUInt32(KyberPreKeyId.Value);
+        }
+
+        if (KyberCiphertext is not null)
+        {
+            cos.WriteTag(8, WireFormat.WireType.LengthDelimited);
+            cos.WriteBytes(ByteString.CopyFrom(KyberCiphertext));
+        }
 
         cos.Flush();
         return ms.ToArray();
@@ -124,7 +160,7 @@ public sealed class PreKeySignalMessage
 
 /// <summary>
 /// WhatsApp SignalMessage wire format.
-/// Prefix: (version << 4) | 3  (typically 0x33 for v3)
+/// Prefix: (version &lt;&lt; 4) | version  (0x33 for v3, 0x44 for v4 PQXDH)
 /// Protobuf fields:
 /// 1: bytes ratchet_key (32 or 33 bytes with 0x05 prefix)
 /// 2: uint32 counter
@@ -144,7 +180,7 @@ public sealed class SignalMessage
 
     public static SignalMessage Parse(byte[] data)
     {
-        if (data.Length < 9)
+        if (data is null || data.Length < 9)
             throw new ArgumentException("SignalMessage too short (minimum 9 bytes for header + MAC)", nameof(data));
 
         byte versionByte = data[0];
@@ -167,6 +203,9 @@ public sealed class SignalMessage
         };
 
         var cis = new CodedInputStream(data, 1, payloadLen - 1);
+        bool hasRatchetKey = false;
+        bool hasCounter = false;
+        bool hasCiphertext = false;
         uint tag;
         while ((tag = cis.ReadTag()) != 0)
         {
@@ -175,28 +214,35 @@ public sealed class SignalMessage
             {
                 case 1:
                     msg.RatchetKey = PreKeySignalMessage.StripKeyPrefix(cis.ReadBytes().ToByteArray());
+                    hasRatchetKey = true;
                     break;
                 case 2:
                     msg.Counter = cis.ReadUInt32();
+                    hasCounter = true;
                     break;
                 case 3:
                     msg.PreviousCounter = cis.ReadUInt32();
                     break;
                 case 4:
                     msg.Ciphertext = cis.ReadBytes().ToByteArray();
+                    hasCiphertext = true;
                     break;
                 default:
                     cis.SkipLastField();
                     break;
             }
         }
+
+        if (!hasRatchetKey || !hasCounter || !hasCiphertext)
+            throw new InvalidDataException("SignalMessage is missing required protobuf fields.");
+
         return msg;
     }
 
     public byte[] SerializeWithoutMac()
     {
         using var ms = new MemoryStream();
-        ms.WriteByte((byte)((Version << 4) | 3));
+        ms.WriteByte((byte)((Version << 4) | Version));
         var cos = new CodedOutputStream(ms);
 
         cos.WriteTag(1, WireFormat.WireType.LengthDelimited);
@@ -217,6 +263,9 @@ public sealed class SignalMessage
 
     public byte[] Serialize(byte[] mac)
     {
+        if (mac is null || mac.Length < 8)
+            throw new ArgumentException("MAC must be at least 8 bytes.", nameof(mac));
+
         byte[] body = SerializeWithoutMac();
         byte[] output = new byte[body.Length + 8];
         Buffer.BlockCopy(body, 0, output, 0, body.Length);

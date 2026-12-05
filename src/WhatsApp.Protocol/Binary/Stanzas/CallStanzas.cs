@@ -166,7 +166,7 @@ public static class CallStanzas
         {
             return CapabilityBit.Clear;
         }
-        int targetByte = (int)(index / 8) & 31;
+        int targetByte = (int)(index / 8);
         if (targetByte >= declaredLen)
         {
             return CapabilityBit.Clear;
@@ -215,7 +215,9 @@ public static class CallStanzas
         }
 
         string stanzaId = stanza.GetAttr("id") ?? string.Empty;
-        string? notify = stanza.GetAttr("notify") is { Length: > 0 } n ? n : null;
+        string? notify = stanza.GetAttr("notify") is { Length: > 0 } n
+            ? n
+            : actionChild.GetAttr("notify") is { Length: > 0 } an ? an : null;
         string? platform = stanza.GetAttr("platform");
         string? version = stanza.GetAttr("version");
         Jid? participant = TryParseAttrJid(stanza, "participant");

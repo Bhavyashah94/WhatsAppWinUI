@@ -155,9 +155,9 @@ public static class AppStateMutationCodec
             {
                 parsedIndex = JsonSerializer.Deserialize<string[]>(actionData.Index.Span) ?? [];
             }
-            catch (JsonException)
+            catch (JsonException ex)
             {
-                parsedIndex = [];
+                throw new AppStateException(AppStateErrorKind.DecodeFailed, "Failed to parse SyncActionData index JSON.", ex);
             }
         }
 

@@ -62,10 +62,29 @@ public sealed class GroupClient
     public async Task<GroupMetadata> CreateGroupAsync(GroupCreateOptions options, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
+        GroupCreateOptions resolvedOptions = options;
+        if (options.Participants.Any(p => p.PrivacyToken is null))
+        {
+            var resolvedParticipants = new List<GroupParticipantOptions>(options.Participants.Count);
+            foreach (GroupParticipantOptions p in options.Participants)
+            {
+                if (p.PrivacyToken is null)
+                {
+                    byte[]? token = await _backend.Protocol.GetTcTokenAsync(p.Jid.ToNonAdString(), ct).ConfigureAwait(false);
+                    resolvedParticipants.Add(p with { PrivacyToken = token });
+                }
+                else
+                {
+                    resolvedParticipants.Add(p);
+                }
+            }
+            resolvedOptions = options with { Participants = resolvedParticipants };
+        }
+
         string iqId = _iqClient.NextRequestId();
-        Node iq = GroupManagementIq.BuildCreateGroup(iqId, options);
+        Node iq = GroupManagementIq.BuildCreateGroup(iqId, resolvedOptions);
         Node resp = await SendRequiredIqAsync(iq, ct).ConfigureAwait(false);
-        GroupMetadata created = GroupManagementIq.ParseCreateGroupResponse(resp, options);
+        GroupMetadata created = GroupManagementIq.ParseCreateGroupResponse(resp, resolvedOptions);
         await CacheAndLearnAsync(created, "create", ct).ConfigureAwait(false);
         return created;
     }
@@ -135,6 +154,10 @@ public sealed class GroupClient
             {
                 await CacheAndLearnAsync(meta, "batch_query", ct).ConfigureAwait(false);
             }
+            else if (entry.Status is BatchGroupLookupStatus.Forbidden or BatchGroupLookupStatus.NotFound)
+            {
+                InvalidateCache(entry.GroupJid);
+            }
         }
         return entries;
     }
@@ -165,8 +188,10 @@ public sealed class GroupClient
             prevId = cached.DescriptionId;
         }
         string iqId = _iqClient.NextRequestId();
-        await SendRequiredIqAsync(GroupManagementIq.BuildSetDescription(iqId, groupJid, description, prevId), ct).ConfigureAwait(false);
-        GroupMetadata? updated = UpdateCached(groupJid, g => g with { Description = description });
+        Node iq = GroupManagementIq.BuildSetDescription(iqId, groupJid, description, prevId);
+        string? newDescId = description is null ? null : iq.GetChild("description")?.GetAttr("id");
+        await SendRequiredIqAsync(iq, ct).ConfigureAwait(false);
+        GroupMetadata? updated = UpdateCached(groupJid, g => g with { Description = description, DescriptionId = newDescId });
         if (updated is not null)
         {
             await _backend.History.UpsertGroupAsync(ToRecord(groupJid.ToNonAdString(), updated), ct).ConfigureAwait(false);
@@ -441,6 +466,17 @@ public sealed class GroupClient
                     break;
 
                 case "add":
+                    var addedMappings = new List<LidPnMappingRecord>();
+                    for (int i = 0; i < act.ParticipantJids.Count; i++)
+                    {
+                        Jid pj = act.ParticipantJids[i];
+                        Jid? pn = i < act.ParticipantPnJids.Count ? act.ParticipantPnJids[i] : null;
+                        TryLearnLidPn(pj, pn, addedMappings);
+                    }
+                    if (addedMappings.Count > 0)
+                    {
+                        await _backend.Protocol.UpsertLidPnMappingsAsync(addedMappings, ct).ConfigureAwait(false);
+                    }
                     UpdateCached(parsed.From, g =>
                     {
                         var list = g.Participants.ToList();
@@ -564,21 +600,18 @@ public sealed class GroupClient
         var mappings = new List<LidPnMappingRecord>();
         foreach (GroupParticipantInfo p in meta.Participants)
         {
-            if (p.Jid.IsLid() && p.PhoneNumber is Jid pn && pn.IsPn())
+            if (p.Jid.IsLid())
             {
-                string pnStr = pn.ToNonAdString();
-                string lidStr = p.Jid.ToNonAdString();
-                _lidPnCache.Learn(pnStr, lidStr, LidPnLearningSource.PeerJid);
-                mappings.Add(new LidPnMappingRecord(pnStr, lidStr));
+                TryLearnLidPn(p.Jid, p.PhoneNumber, mappings);
             }
-            else if (p.Jid.IsPn() && p.Lid is Jid lid && lid.IsLid())
+            else if (p.Jid.IsPn())
             {
-                string pnStr = p.Jid.ToNonAdString();
-                string lidStr = lid.ToNonAdString();
-                _lidPnCache.Learn(pnStr, lidStr, LidPnLearningSource.PeerJid);
-                mappings.Add(new LidPnMappingRecord(pnStr, lidStr));
+                TryLearnLidPn(p.Lid, p.Jid, mappings);
             }
         }
+        TryLearnLidPn(meta.Creator, meta.CreatorPn, mappings);
+        TryLearnLidPn(meta.SubjectOwner, meta.SubjectOwnerPn, mappings);
+        TryLearnLidPn(meta.DescriptionOwner, meta.DescriptionOwnerPn, mappings);
         if (mappings.Count > 0)
         {
             await _backend.Protocol.UpsertLidPnMappingsAsync(mappings, ct).ConfigureAwait(false);
@@ -587,6 +620,17 @@ public sealed class GroupClient
         if (_emitEvent is not null)
         {
             await _emitEvent(new GroupMetadataUpdatedEvent(key, reason, meta.Participants.Count)).ConfigureAwait(false);
+        }
+    }
+
+    private void TryLearnLidPn(Jid? maybeLid, Jid? maybePn, List<LidPnMappingRecord> mappings)
+    {
+        if (maybeLid is Jid lid && lid.IsLid() && maybePn is Jid pn && pn.IsPn())
+        {
+            string pnStr = pn.ToNonAdString();
+            string lidStr = lid.ToNonAdString();
+            _lidPnCache.Learn(pnStr, lidStr, LidPnLearningSource.PeerJid);
+            mappings.Add(new LidPnMappingRecord(pnStr, lidStr));
         }
     }
 
@@ -620,7 +664,9 @@ public sealed class GroupClient
             meta.Description,
             meta.IsLocked,
             meta.IsAnnouncement,
-            meta.Participants.Count);
+            meta.Participants.Count,
+            meta.ParentGroupJid?.ToNonAdString(),
+            meta.IsParentGroup);
 
     private static string ComputeGroupParticipantsPhash(GroupMetadata meta)
     {

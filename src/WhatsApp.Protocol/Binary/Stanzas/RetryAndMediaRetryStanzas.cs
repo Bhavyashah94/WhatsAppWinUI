@@ -31,6 +31,12 @@ public sealed record RetryPreKeyUploadBundle(
     byte[] SignedPreKeySignature64,
     byte[]? DeviceIdentityBytes = null);
 
+public sealed record AggregatedParticipantReceipt(
+    Jid Participant,
+    string Type,
+    long TimestampSeconds,
+    Jid? ParticipantPn = null);
+
 public sealed record ParsedReceiptStanza(
     string MessageId,
     Jid From,
@@ -43,7 +49,12 @@ public sealed record ParsedReceiptStanza(
     uint? RegistrationId,
     PreKeyBundle? RetryKeyBundle,
     byte[]? ServerErrorEncPayload,
-    byte[]? ServerErrorEncIv);
+    byte[]? ServerErrorEncIv,
+    IReadOnlyList<AggregatedParticipantReceipt>? ParticipantReceipts = null,
+    Jid? ParticipantPn = null,
+    string? AggregatedExternalId = null,
+    bool IsIntegrityDrop = false,
+    bool HasExplicitTimestamp = false);
 
 public sealed record ParsedMediaRetryNotification(
     Jid From,
@@ -64,7 +75,7 @@ public static class RetryAndMediaRetryStanzas
 {
     public const int MaxRetryCount = 5;
     public const int MinRetryCountForKeys = 2;
-    public const int ReceiptModeHidFailedDecrypt = 1;
+    public const int ReceiptModeHidFailedDecrypt = 1 << 2;
 
     public static Node BuildRetryReceipt(
         string messageId,
@@ -169,28 +180,67 @@ public static class RetryAndMediaRetryStanzas
             type = "sent";
         }
         Jid? participant = TryParseAttrJid(receipt, "participant");
+        Jid? participantPn = TryParseAttrJid(receipt, "participant_pn");
         Jid? recipient = TryParseAttrJid(receipt, "recipient");
-        long ts = long.TryParse(receipt.GetAttr("t"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long tVal) && tVal > 0
+        bool hasExplicitTs = long.TryParse(receipt.GetAttr("t"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long tVal) && tVal > 0;
+        long ts = hasExplicitTs
             ? tVal
             : (time ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds();
+        bool isIntegrityDrop = receipt.GetChild("error") is { } errNode
+            && string.Equals(errNode.GetAttr("type"), "integrity-drop", StringComparison.OrdinalIgnoreCase);
 
         var additionalIds = new List<string>();
         if (receipt.GetChild("list") is { } listNode)
         {
+            bool isView = string.Equals(type, "view", StringComparison.Ordinal);
             foreach (Node item in listNode.GetChildren("item"))
             {
-                if (item.GetAttr("id") is { Length: > 0 } itemId)
+                string? itemId = isView
+                    ? item.GetAttr("server_id") ?? item.GetAttr("id")
+                    : item.GetAttr("id");
+                if (itemId is { Length: > 0 })
                 {
                     additionalIds.Add(itemId);
                 }
             }
         }
+        string? aggregatedExternalId = null;
+        List<AggregatedParticipantReceipt>? participantReceipts = null;
+        if (receipt.GetChild("participants") is { } participantsNode)
+        {
+            string? aggId = participantsNode.GetAttr("message_id") ?? participantsNode.GetAttr("key");
+            if (!string.IsNullOrEmpty(aggId))
+            {
+                aggregatedExternalId = aggId;
+                if (!string.Equals(aggId, msgId, StringComparison.Ordinal))
+                {
+                    additionalIds.Add(aggId);
+                }
+            }
+
+            foreach (Node userNode in participantsNode.GetChildren("user"))
+            {
+                if (TryParseAttrJid(userNode, "jid") is not Jid userJid)
+                {
+                    continue;
+                }
+
+                string userType = userNode.GetAttr("type") ?? type;
+                long userTs = long.TryParse(userNode.GetAttr("t"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long utVal) && utVal > 0
+                    ? utVal
+                    : ts;
+                Jid? userPn = TryParseAttrJid(userNode, "participant_pn");
+                participantReceipts ??= [];
+                participantReceipts.Add(new AggregatedParticipantReceipt(userJid, userType, userTs, userPn));
+            }
+        }
 
         int? retryCount = null;
-        if (receipt.GetChild("retry") is { } retryNode
-            && int.TryParse(retryNode.GetAttr("count"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int rc))
+        if (receipt.GetChild("retry") is { } retryNode)
         {
-            retryCount = rc;
+            retryCount = int.TryParse(retryNode.GetAttr("count"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int rc)
+                ? rc
+                : 0;
         }
 
         uint? regId = null;
@@ -201,7 +251,7 @@ public static class RetryAndMediaRetryStanzas
         }
 
         PreKeyBundle? retryBundle = null;
-        if (type == ReceiptStanza.TypeRetry && receipt.GetChild("keys") is not null)
+        if ((type == ReceiptStanza.TypeRetry || type == "enc_rekey_retry") && receipt.GetChild("keys") is not null)
         {
             Jid senderDev = participant ?? from;
             PreKeyIq.TryParseSingleBundle(senderDev, receipt, expectedAccountIdentity: null, out retryBundle);
@@ -227,7 +277,12 @@ public static class RetryAndMediaRetryStanzas
             regId,
             retryBundle,
             errPayload,
-            errIv);
+            errIv,
+            participantReceipts,
+            participantPn,
+            aggregatedExternalId,
+            isIntegrityDrop,
+            hasExplicitTs);
     }
 
     public static Node BuildMediaServerErrorReceipt(
@@ -264,19 +319,48 @@ public static class RetryAndMediaRetryStanzas
 
         return new Node("receipt", attrs, new Node[]
         {
-            new("encrypt", new Node[]
-            {
-                new("enc_p", encryptedPayload),
-                new("enc_iv", iv12)
-            }),
+            BuildEncryptNode(encryptedPayload, iv12),
             new("rmr", rmrAttrs)
         });
     }
 
+    /// <summary>
+    /// Builds a peer media-retry <c>server-error</c> receipt requesting re-upload of an expired or
+    /// unreachable <see cref="Whatsapp.Message.Types.HistorySyncNotification"/> chunk from the primary phone.
+    /// Matches <c>WAWebSendHistSyncServerErrorReceiptJob</c>.
+    /// </summary>
+    public static Node BuildHistorySyncServerErrorReceipt(
+        string stanzaId,
+        Jid primaryUserJid,
+        byte[] encryptedPayload,
+        byte[] iv12)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stanzaId);
+
+        var attrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal)
+        {
+            ["id"] = stanzaId,
+            ["to"] = primaryUserJid.ToNonAd(),
+            ["type"] = "server-error",
+            ["category"] = "peer"
+        };
+
+        return new Node("receipt", attrs, new[] { BuildEncryptNode(encryptedPayload, iv12) });
+    }
+
+    private static Node BuildEncryptNode(byte[] encryptedPayload, byte[] iv12) =>
+        new("encrypt", new Node[]
+        {
+            new("enc_p", encryptedPayload),
+            new("enc_iv", iv12)
+        });
+
     public static ParsedMediaRetryNotification? ParseMediaRetryNotification(Node notification)
     {
         ArgumentNullException.ThrowIfNull(notification);
-        if (notification.GetAttr("from") is not { Length: > 0 } fromStr || !Jid.TryParse(fromStr, out Jid from))
+        if (notification.Tag != "notification"
+            || notification.GetAttr("from") is not { Length: > 0 } fromStr
+            || !Jid.TryParse(fromStr, out Jid from))
         {
             return null;
         }
@@ -300,7 +384,7 @@ public static class RetryAndMediaRetryStanzas
             notification.GetAttr("id") ?? string.Empty,
             TryParseAttrJid(rmrNode, "jid"),
             string.Equals(rmrNode?.GetAttr("from_me"), "true", StringComparison.OrdinalIgnoreCase),
-            TryParseAttrJid(rmrNode, "participant"),
+            TryParseAttrJid(rmrNode, "participant") ?? TryParseAttrJid(notification, "participant"),
             payload ?? Array.Empty<byte>(),
             iv ?? Array.Empty<byte>(),
             errCode);

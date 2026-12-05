@@ -27,7 +27,11 @@ public sealed class DeviceCredentials
     public byte[]? EdgeRoutingInfo { get; set; }
     public byte[]? AccountIdentityBytes { get; set; }
 
-    public bool IsRegistered => Pn != null;
+    public bool IsRegistered =>
+        Pn != null &&
+        NoiseKey.PrivateKey is { Length: 32 } &&
+        IdentityKey.PrivateKey is { Length: 32 } &&
+        AdvSecretKey is { Length: 32 };
 
     public static DeviceCredentials CreateNew(string pushName = "WhatsApp Desktop")
     {
@@ -48,7 +52,7 @@ public sealed class DeviceCredentials
             SignedPreKey = signedPreKey,
             SignedPreKeySignature = signature,
             SignedPreKeyId = 1,
-            RegistrationId = (uint)RandomNumberGenerator.GetInt32(1, 16380),
+            RegistrationId = (uint)RandomNumberGenerator.GetInt32(1, 16381),
             AdvSecretKey = RandomNumberGenerator.GetBytes(32),
             PushName = pushName
         };

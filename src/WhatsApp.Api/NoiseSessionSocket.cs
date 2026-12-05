@@ -183,6 +183,7 @@ public sealed class NoiseSessionSocket : IAsyncDisposable
                     // Permanently retire the write key and fail every caller waiting on this batch.
                     _codec.PoisonEncoder();
                     fatalError = ex;
+                    _outboundChannel.Writer.TryComplete();
                     foreach (var waiter in activeWaiters)
                     {
                         waiter.Completion.TrySetException(ex);
@@ -195,11 +196,13 @@ public sealed class NoiseSessionSocket : IAsyncDisposable
         }
         catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
         {
+            _outboundChannel.Writer.TryComplete();
             DrainRemainingOnFailure(new OperationCanceledException("NoiseSessionSocket closed."));
         }
         catch (Exception ex)
         {
             _codec.PoisonEncoder();
+            _outboundChannel.Writer.TryComplete();
             DrainRemainingOnFailure(ex);
         }
     }

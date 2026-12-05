@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Net.WebSockets;
+using WhatsApp.Protocol.Abstractions;
 using WhatsApp.Protocol.Binary;
 using WhatsApp.Protocol.Binary.Stanzas;
 using WhatsApp.Protocol.Noise;

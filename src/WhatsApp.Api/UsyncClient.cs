@@ -89,13 +89,21 @@ public sealed class UsyncClient
         }
 
         var result = new Dictionary<string, ResolvedDeviceList>(StringComparer.OrdinalIgnoreCase);
+        var cachedByJid = new Dictionary<string, IReadOnlyList<uint>>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var toFetch = new List<UsyncUserSpec>();
 
         foreach (Jid raw in userJids)
         {
             Jid bare = raw.ToNonAd();
             string bareStr = bare.ToString();
+            if (!seen.Add(bareStr))
+            {
+                continue;
+            }
+
             IReadOnlyList<uint> cached = await _backend.Protocol.GetDeviceListAsync(bareStr, ct).ConfigureAwait(false);
+            cachedByJid[bareStr] = cached;
             if (allowCachedOnly && cached.Count > 0)
             {
                 result[bareStr] = new ResolvedDeviceList(bare, cached, AdvVerified: true);
@@ -125,6 +133,8 @@ public sealed class UsyncClient
         Node response = await _iqClient.SendIqAsync(iq, IqClient.DefaultTimeout, ct).ConfigureAwait(false);
         UsyncResponse parsed = UsyncProtocol.ParseResponse(response);
 
+        bool globalDevicesError = parsed.ResultErrors.ContainsKey("devices");
+
         foreach (UsyncUserResult user in parsed.Users)
         {
             if (user.Jid is not Jid uJid)
@@ -146,10 +156,30 @@ public sealed class UsyncClient
                     .ConfigureAwait(false);
             }
 
-            (IReadOnlyList<uint> filteredIds, bool verified) = await ValidateAndFilterDevicesAsync(bare, user, ct)
-                .ConfigureAwait(false);
+            if (globalDevicesError || user.Errors.ContainsKey("devices"))
+            {
+                if (cachedByJid.TryGetValue(bareStr, out IReadOnlyList<uint>? existing) && existing.Count > 0)
+                {
+                    result[bareStr] = new ResolvedDeviceList(bare, existing, AdvVerified: true);
+                }
+                else
+                {
+                    result[bareStr] = new ResolvedDeviceList(bare, [0u], AdvVerified: false);
+                }
+                continue;
+            }
 
-            await _backend.Protocol.SaveDeviceListAsync(bareStr, filteredIds, ct).ConfigureAwait(false);
+            DeviceListRecord? localRecord = await _backend.Protocol.GetDeviceListRecordAsync(bareStr, ct).ConfigureAwait(false);
+            (IReadOnlyList<uint> filteredIds, bool verified, DeviceListRecord? newRecord, bool shouldPersist) =
+                await ValidateAndFilterDevicesAsync(bare, user, localRecord, ct).ConfigureAwait(false);
+
+            if (shouldPersist)
+            {
+                await _backend.Protocol.SaveDeviceListRecordAsync(
+                    bareStr,
+                    newRecord ?? new DeviceListRecord(filteredIds),
+                    ct).ConfigureAwait(false);
+            }
             result[bareStr] = new ResolvedDeviceList(bare, filteredIds, verified, user.DeviceListHash);
         }
 
@@ -182,9 +212,19 @@ public sealed class UsyncClient
 
         foreach (UsyncUserResult user in parsed.Users)
         {
-            if (user.Jid is Jid pn && user.Lid is Jid lid)
+            if (user.Jid is not Jid uJid)
             {
-                await LearnMappingAsync(pn.ToNonAdString(), lid.ToNonAdString(), LidPnLearningSource.Usync, ct)
+                continue;
+            }
+
+            if (uJid.IsPn() && user.Lid is Jid lid)
+            {
+                await LearnMappingAsync(uJid.ToNonAdString(), lid.ToNonAdString(), LidPnLearningSource.Usync, ct)
+                    .ConfigureAwait(false);
+            }
+            else if (uJid.IsLid() && user.PnJid is Jid pn)
+            {
+                await LearnMappingAsync(pn.ToNonAdString(), uJid.ToNonAdString(), LidPnLearningSource.Usync, ct)
                     .ConfigureAwait(false);
             }
         }
@@ -199,12 +239,28 @@ public sealed class UsyncClient
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(jids);
+        if (jids.Count == 0)
+        {
+            return new Dictionary<string, UsyncUserResult>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        bool includeLid = protocols.HasFlag(UsyncProtocolSet.Lid);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var users = new List<UsyncUserSpec>(jids.Count);
         foreach (Jid raw in jids)
         {
             Jid bare = raw.ToNonAd();
-            byte[]? tcToken = await _backend.Protocol.GetTcTokenAsync(bare.ToString(), ct).ConfigureAwait(false);
-            users.Add(new UsyncUserSpec { Jid = bare, TcToken = tcToken });
+            string bareStr = bare.ToString();
+            if (!seen.Add(bareStr))
+            {
+                continue;
+            }
+
+            byte[]? tcToken = await _backend.Protocol.GetTcTokenAsync(bareStr, ct).ConfigureAwait(false);
+            Jid? knownLid = includeLid && bare.IsPn() && _lidPnCache.TryGetLid(bareStr, out string? lidStr) && !string.IsNullOrEmpty(lidStr) && Jid.TryParse(lidStr, out Jid parsedLid)
+                ? parsedLid
+                : null;
+            users.Add(new UsyncUserSpec { Jid = bare, KnownLid = knownLid, TcToken = tcToken });
         }
 
         string iqId = _iqClient.NextRequestId();
@@ -243,36 +299,45 @@ public sealed class UsyncClient
         return dict;
     }
 
-    private async Task<(IReadOnlyList<uint> DeviceIds, bool Verified)> ValidateAndFilterDevicesAsync(
+    private async Task<(IReadOnlyList<uint> DeviceIds, bool Verified, DeviceListRecord? Record, bool ShouldPersist)> ValidateAndFilterDevicesAsync(
         Jid bareUser,
         UsyncUserResult user,
+        DeviceListRecord? localRecord,
         CancellationToken ct)
     {
-        if (user.Devices.Count == 0)
+        if (user.Devices.Count == 0 || !user.Devices.Any(d => d.Id != 0))
         {
-            return ([0u], true);
-        }
+            if (user.KeyIndexTimestampSeconds is long omittedTs
+                && localRecord?.Timestamp is long localTs
+                && omittedTs < localTs
+                && localRecord.DeviceIds.Count > 0)
+            {
+                return (localRecord.DeviceIds, true, localRecord, false);
+            }
 
-        bool hasCompanions = user.Devices.Any(d => d.Id != 0);
-        if (!hasCompanions)
-        {
-            return (user.Devices.Select(d => d.Id).Distinct().ToArray(), true);
+            var primaryOnly = new DeviceListRecord(
+                [0u],
+                Timestamp: user.KeyIndexTimestampSeconds ?? localRecord?.Timestamp,
+                ExpectedTs: user.ExpectedTimestampSeconds);
+            return ([0u], true, primaryOnly, true);
         }
 
         if (user.SignedKeyIndexBytes is not { Length: > 0 } signedBytes)
         {
             // Companions returned without ADV key-index signature -> fall back to primary device 0 only.
-            return ([0u], false);
+            return ([0u], false, null, true);
         }
 
         bool hasHosted = user.Devices.Any(d => d.IsHosted);
         PairingCrypto.DecodedKeyIndexList? decoded = null;
+        bool verified = false;
 
         if (hasHosted)
         {
             decoded = PairingCrypto.VerifyHostedKeyIndexList(signedBytes, out byte[]? hostedAccountPub);
             if (decoded is not null && hostedAccountPub is { Length: 32 })
             {
+                verified = true;
                 await _backend.Signal.SaveIdentityAsync(bareUser.ToProtocolAddress(), hostedAccountPub, ct).ConfigureAwait(false);
             }
         }
@@ -285,8 +350,9 @@ public sealed class UsyncClient
                 decoded = PairingCrypto.VerifyKeyIndexList(signedBytes, normalized32);
                 if (decoded is null)
                 {
-                    return ([0u], false);
+                    return ([0u], false, null, true);
                 }
+                verified = true;
             }
             else
             {
@@ -296,7 +362,18 @@ public sealed class UsyncClient
 
         if (decoded is null)
         {
-            return ([0u], false);
+            return ([0u], false, null, true);
+        }
+
+        long decodedTs = unchecked((long)decoded.Timestamp);
+        if (user.KeyIndexTimestampSeconds is long attrTs && decodedTs != attrTs)
+        {
+            return ([0u], false, null, true);
+        }
+
+        if (localRecord?.Timestamp is long prevTs && decodedTs < prevTs && localRecord.DeviceIds.Count > 0)
+        {
+            return (localRecord.DeviceIds, true, localRecord, false);
         }
 
         var filtered = new List<uint> { 0u };
@@ -307,13 +384,22 @@ public sealed class UsyncClient
                 continue;
             }
 
-            if (dev.KeyIndex is uint ki && (decoded.ValidIndexes.Contains(ki) || ki > decoded.CurrentIndex))
+            if (dev.KeyIndex is uint ki && decoded.ValidIndexes.Contains(ki))
             {
                 filtered.Add(dev.Id);
             }
         }
 
-        return (filtered.Distinct().ToArray(), true);
+        uint[] distinctIds = filtered.Distinct().ToArray();
+        var record = new DeviceListRecord(
+            distinctIds,
+            RawId: decoded.RawId,
+            Timestamp: decodedTs,
+            ValidIndexes: decoded.ValidIndexes,
+            CurrentIndex: decoded.CurrentIndex,
+            ExpectedTs: user.ExpectedTimestampSeconds,
+            AdvAccountType: decoded.AccountType.ToString());
+        return (distinctIds, verified, record, true);
     }
 
     private async Task<byte[]?> LoadPrimaryIdentityAsync(Jid bareUser, CancellationToken ct)

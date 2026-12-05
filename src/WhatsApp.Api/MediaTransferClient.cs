@@ -240,9 +240,26 @@ public sealed class MediaTransferClient
                         fileEncSha256,
                         resumeCheck: false,
                         byteStart: resumeOffset > 0 ? resumeOffset : null,
-                        byteEnd: resumeOffset > 0 ? encTotalLen - 1L : null);
+                        byteEnd: resumeOffset > 0 ? encTotalLen : null);
 
-                    byte[] respBytes = await sendUploadAsync(uploadUrl, resumeOffset, ct).ConfigureAwait(false);
+                    byte[] respBytes;
+                    try
+                    {
+                        respBytes = await sendUploadAsync(uploadUrl, resumeOffset, ct).ConfigureAwait(false);
+                    }
+                    catch (HttpRequestException ex) when (resumeOffset > 0 && ex.StatusCode == HttpStatusCode.UnsupportedMediaType)
+                    {
+                        // WAWebMmsClientUploadRetryResume: 415 on resumed upload falls back to sending the whole file from offset 0.
+                        resumeOffset = 0;
+                        Uri fullUploadUrl = MediaCipher.BuildMmsUploadUrl(
+                            host,
+                            mediaType,
+                            fileEncSha256,
+                            mediaConn.Auth,
+                            fileEncSha256,
+                            resumeCheck: false);
+                        respBytes = await sendUploadAsync(fullUploadUrl, 0, ct).ConfigureAwait(false);
+                    }
                     (string url, string directPath, string? handle) = ParseUploadJsonResponse(respBytes);
                     return new UploadedMediaResult(
                         url,
@@ -294,7 +311,8 @@ public sealed class MediaTransferClient
             if (status is HttpStatusCode.RequestEntityTooLarge
                 or HttpStatusCode.BadRequest
                 or HttpStatusCode.UnsupportedMediaType
-                or HttpStatusCode.UnprocessableEntity)
+                or HttpStatusCode.UnprocessableEntity
+                or HttpStatusCode.InsufficientStorage)
             {
                 return true;
             }
@@ -322,22 +340,22 @@ public sealed class MediaTransferClient
             return DecodeDownloadedBytes(directBytes, mediaType, mediaKey.Span, expectedFileSha256.Span, expectedFileEncSha256.Span);
         }
 
-        MediaConnInfo mediaConn = await GetMediaConnAsync(forceRefresh: false, ct).ConfigureAwait(false);
         Exception? lastError = null;
 
-        foreach (bool forceRefresh in new[] { false, true })
+        for (int authAttempt = 0; authAttempt < 2; authAttempt++)
         {
-            if (forceRefresh)
-            {
-                mediaConn = await GetMediaConnAsync(forceRefresh: true, ct).ConfigureAwait(false);
-            }
-
+            MediaConnInfo mediaConn = await GetMediaConnAsync(forceRefresh: authAttempt > 0, ct).ConfigureAwait(false);
             string[] hosts = mediaConn.GetOrderedHosts()
                 .DefaultIfEmpty(SyncdCoordinator.DefaultMediaHost)
                 .ToArray();
 
             foreach (string host in hosts)
             {
+                if (authAttempt == 0 && mediaConn.IsExpired(_timeProvider))
+                {
+                    break;
+                }
+
                 try
                 {
                     Uri url = MediaCipher.BuildMmsDownloadUrl(host, directPath, mediaConn.Auth, mediaType);
@@ -349,6 +367,19 @@ public sealed class MediaTransferClient
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    if (IsNonRetriableDownloadError(ex))
+                    {
+                        throw new IOException($"MMS download failed for '{directPath}' on '{host}' (non-retriable): {ex.Message}", ex);
+                    }
+                    if (ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized })
+                    {
+                        lastError = ex;
+                        if (authAttempt == 0)
+                        {
+                            break;
+                        }
+                        throw new IOException($"MMS download failed auth after media_conn refresh on '{host}': {ex.Message}", ex);
+                    }
                     lastError = ex;
                 }
             }
@@ -384,22 +415,22 @@ public sealed class MediaTransferClient
                 return;
             }
 
-            MediaConnInfo mediaConn = await GetMediaConnAsync(forceRefresh: false, ct).ConfigureAwait(false);
             Exception? lastError = null;
 
-            foreach (bool forceRefresh in new[] { false, true })
+            for (int authAttempt = 0; authAttempt < 2; authAttempt++)
             {
-                if (forceRefresh)
-                {
-                    mediaConn = await GetMediaConnAsync(forceRefresh: true, ct).ConfigureAwait(false);
-                }
-
+                MediaConnInfo mediaConn = await GetMediaConnAsync(forceRefresh: authAttempt > 0, ct).ConfigureAwait(false);
                 string[] hosts = mediaConn.GetOrderedHosts()
                     .DefaultIfEmpty(SyncdCoordinator.DefaultMediaHost)
                     .ToArray();
 
                 foreach (string host in hosts)
                 {
+                    if (authAttempt == 0 && mediaConn.IsExpired(_timeProvider))
+                    {
+                        break;
+                    }
+
                     try
                     {
                         Uri url = MediaCipher.BuildMmsDownloadUrl(host, directPath, mediaConn.Auth, mediaType);
@@ -413,6 +444,19 @@ public sealed class MediaTransferClient
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        if (IsNonRetriableDownloadError(ex))
+                        {
+                            throw new IOException($"MMS streaming download failed for '{directPath}' on '{host}' (non-retriable): {ex.Message}", ex);
+                        }
+                        if (ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized })
+                        {
+                            lastError = ex;
+                            if (authAttempt == 0)
+                            {
+                                break;
+                            }
+                            throw new IOException($"MMS streaming download failed auth after media_conn refresh on '{host}': {ex.Message}", ex);
+                        }
                         lastError = ex;
                     }
                 }
@@ -569,6 +613,20 @@ public sealed class MediaTransferClient
             // Non-fatal: resume probe miss falls back to full offset 0 POST.
         }
         return (0, null);
+    }
+
+    private static bool IsNonRetriableDownloadError(Exception ex)
+    {
+        if (ex is HttpRequestException { StatusCode: HttpStatusCode status })
+        {
+            return status is HttpStatusCode.BadRequest
+                or HttpStatusCode.Forbidden
+                or HttpStatusCode.NotFound
+                or HttpStatusCode.Gone
+                or HttpStatusCode.InsufficientStorage;
+        }
+
+        return ex is CryptographicException or InvalidDataException;
     }
 
     private static byte[] DecodeDownloadedBytes(

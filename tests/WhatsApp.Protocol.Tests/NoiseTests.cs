@@ -455,11 +455,27 @@ public class NoiseTests
         Assert.AreEqual(32, bob.PrivateKey.Length);
         Assert.AreEqual(32, bob.PublicKey.Length);
 
+        // Private key must be clamped per Curve25519 spec
+        Assert.AreEqual(0, alice.PrivateKey[0] & 7);
+        Assert.AreEqual(0, alice.PrivateKey[31] & 128);
+        Assert.AreEqual(64, alice.PrivateKey[31] & 64);
+
         byte[] secretAlice = Curve25519.CalculateSharedSecret(alice.PrivateKey, bob.PublicKey);
         byte[] secretBob = Curve25519.CalculateSharedSecret(bob.PrivateKey, alice.PublicKey);
 
         Assert.AreEqual(32, secretAlice.Length);
         CollectionAssert.AreEqual(secretAlice, secretBob);
+
+        // Null keys must throw ArgumentNullException
+        Assert.ThrowsException<ArgumentNullException>(() =>
+        {
+            Curve25519.CalculateSharedSecret(null!, bob.PublicKey);
+        });
+
+        Assert.ThrowsException<ArgumentNullException>(() =>
+        {
+            Curve25519.CalculateSharedSecret(alice.PrivateKey, null!);
+        });
 
         // Invalid key lengths must throw ArgumentException
         Assert.ThrowsException<ArgumentException>(() =>

@@ -96,4 +96,44 @@ public sealed class CommentsBroadcastAndPqNoiseProtocolTests
         CollectionAssert.AreEqual(new byte[] { 5, 6 }, cf.ExtendedCiphertext);
         Assert.IsTrue(cf.SimulateXxkemFs);
     }
+
+    [TestMethod]
+    public void BroadcastIqs_CompanionSkdmKeepsPrimaryToNode_And_Phash_And_IvValidation()
+    {
+        Jid bJid = Jid.Parse("1700000001@broadcast");
+        Jid user1 = Jid.Parse("100000000000002@lid");
+        Jid user1Companion = user1 with { Device = 1 };
+
+        // When SKDM is only for a companion device (device > 0), the bare user <to> node must still be emitted.
+        Node stanza = BroadcastIqs.BuildBroadcastMessageStanza(
+            "BC-MSG-2",
+            bJid,
+            [user1],
+            new Message { Conversation = "Hi" },
+            [1, 2, 3],
+            skdmTargets: [(user1Companion, "pkmsg", [9, 8])],
+            phash: "2:testphash");
+
+        Assert.AreEqual("2:testphash", stanza.GetAttr("phash"));
+        Node[] toNodes = stanza.GetChild("participants")!.GetChildren("to").ToArray();
+        Assert.AreEqual(2, toNodes.Length);
+        Assert.AreEqual("100000000000002:1@lid", toNodes[0].GetAttr("jid"));
+        Assert.AreEqual("100000000000002@lid", toNodes[1].GetAttr("jid"));
+
+        // Empty recipients + no SKDM targets omits <participants> node.
+        Node noRcptStanza = BroadcastIqs.BuildBroadcastMessageStanza(
+            "BC-MSG-3",
+            bJid,
+            Array.Empty<Jid>(),
+            new Message { Conversation = "Hi" },
+            [1, 2, 3]);
+        Assert.IsNull(noRcptStanza.GetChild("participants"));
+
+        // Invalid IV length throws ArgumentException.
+        Assert.ThrowsException<ArgumentException>(() =>
+            BroadcastIqs.BuildEncCommentMessage(
+                new MessageKey { Id = "1" },
+                [1, 2, 3],
+                new byte[8]));
+    }
 }

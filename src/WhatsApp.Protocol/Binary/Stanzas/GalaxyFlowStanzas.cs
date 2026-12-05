@@ -193,6 +193,15 @@ public static class GalaxyFlowStanzas
         ReadOnlySpan<byte> requestIv)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(encryptedResponseBase64);
+        if (aesKey.Length is not (16 or 32))
+        {
+            throw new ArgumentException("Flows AES key must be 16 or 32 bytes.", nameof(aesKey));
+        }
+        if (requestIv.Length is not (12 or 16))
+        {
+            throw new ArgumentException("Flows IV must be 12 or 16 bytes.", nameof(requestIv));
+        }
+
         byte[] raw = Convert.FromBase64String(encryptedResponseBase64);
         if (raw.Length < 16)
         {
@@ -223,7 +232,8 @@ public static class GalaxyFlowStanzas
 
         var merged = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["flow_token"] = flowToken
+            ["flow_token"] = flowToken,
+            ["flow_message_version"] = 1
         };
         foreach (var kv in formValues)
         {

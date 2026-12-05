@@ -52,6 +52,39 @@ public sealed class PreKeyManagerAndCodecTests
     }
 
     [TestMethod]
+    public void PreKeyManager_EncodesTaggedPublicKeysAndWrapsIdsAt24BitBorder()
+    {
+        var identity = Curve25519.GenerateKeyPair();
+        var spk = PreKeyManager.CreateSignedPreKey(id: 7, identity, timestampSeconds: 1_779_643_793);
+
+        var spkProto = global::Whatsapp.SignedPreKeyRecordStructure.Parser.ParseFrom(spk.RecordBytes);
+        Assert.AreEqual(33, spkProto.PublicKey.Length);
+        Assert.AreEqual(0x05, spkProto.PublicKey[0]);
+
+        var nearBorder = PreKeyManager.GeneratePreKeys(startId: PreKeyManager.PreKeyNonInclusiveUpperBorder - 2, count: 4);
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                PreKeyManager.PreKeyNonInclusiveUpperBorder - 2,
+                PreKeyManager.PreKeyNonInclusiveUpperBorder - 1,
+                1u,
+                2u
+            },
+            nearBorder.Select(k => k.Id).ToArray());
+
+        var pkProto = global::Whatsapp.PreKeyRecordStructure.Parser.ParseFrom(nearBorder[0].RecordBytes);
+        Assert.AreEqual(33, pkProto.PublicKey.Length);
+        Assert.AreEqual(0x05, pkProto.PublicKey[0]);
+
+        var wrappedStart = PreKeyManager.GeneratePreKeys(startId: PreKeyManager.PreKeyNonInclusiveUpperBorder, count: 2);
+        CollectionAssert.AreEqual(new[] { 1u, 2u }, wrappedStart.Select(k => k.Id).ToArray());
+
+        Assert.ThrowsException<ArgumentOutOfRangeException>(() => PreKeyManager.GeneratePreKeys(0, 1));
+        Assert.ThrowsException<ArgumentOutOfRangeException>(() =>
+            PreKeyManager.CreateSignedPreKey(PreKeyManager.PreKeyNonInclusiveUpperBorder, identity));
+    }
+
+    [TestMethod]
     public void SignalStateCodec_RoundTripsSessionWithPendingPreKeyAndSkippedMessages()
     {
         var aliceId = Curve25519.GenerateKeyPair();
@@ -153,5 +186,79 @@ public sealed class PreKeyManagerAndCodecTests
 
         CollectionAssert.AreEqual(aliceId.PublicKey, fromLegacy.LocalIdentity);
         CollectionAssert.AreEqual(bobId.PublicKey, fromLegacy.RemoteIdentity);
+    }
+
+    [TestMethod]
+    public void SignalStateCodec_EmitsTaggedKeysAndValidatesVersionAndKeyLengths()
+    {
+        var aliceId = Curve25519.GenerateKeyPair();
+        var bobId = Curve25519.GenerateKeyPair();
+        var bobSpk = PreKeyManager.CreateSignedPreKey(21, bobId);
+        var bundle = new PreKeyBundle(1111, 0, bobSpk.Id, bobSpk.KeyPair.PublicKey, bobSpk.Signature, bobId.PublicKey);
+
+        SignalSession session = SignalCipher.InitiateSession(bundle, aliceId, 2222);
+        byte[] encoded = SignalStateCodec.SerializeSession(session);
+        var recordProto = global::Whatsapp.RecordStructure.Parser.ParseFrom(encoded);
+        Assert.AreEqual(33, recordProto.CurrentSession.LocalIdentityPublic.Length);
+        Assert.AreEqual(0x05, recordProto.CurrentSession.LocalIdentityPublic[0]);
+        Assert.AreEqual(33, recordProto.CurrentSession.RemoteIdentityPublic.Length);
+        Assert.AreEqual(0x05, recordProto.CurrentSession.RemoteIdentityPublic[0]);
+        Assert.AreEqual(33, recordProto.CurrentSession.SenderChain.SenderRatchetKey.Length);
+        Assert.AreEqual(0x05, recordProto.CurrentSession.SenderChain.SenderRatchetKey[0]);
+
+        // Bad sessionVersion (< 3 or > 4)
+        var badVer = recordProto.Clone();
+        badVer.CurrentSession.SessionVersion = 5;
+        Assert.ThrowsException<InvalidDataException>(() =>
+            SignalStateCodec.DeserializeSession(Google.Protobuf.MessageExtensions.ToByteArray(badVer)));
+
+        // Truncated rootKey
+        var badRoot = recordProto.Clone();
+        badRoot.CurrentSession.RootKey = Google.Protobuf.ByteString.CopyFrom(new byte[16]);
+        Assert.ThrowsException<InvalidDataException>(() =>
+            SignalStateCodec.DeserializeSession(Google.Protobuf.MessageExtensions.ToByteArray(badRoot)));
+
+        // Missing senderChain.chainKey
+        var missingChainKey = recordProto.Clone();
+        missingChainKey.CurrentSession.SenderChain.ChainKey = null;
+        Assert.ThrowsException<InvalidDataException>(() =>
+            SignalStateCodec.DeserializeSession(Google.Protobuf.MessageExtensions.ToByteArray(missingChainKey)));
+
+        // Bad messageKey IV length
+        var badMk = recordProto.Clone();
+        badMk.CurrentSession.ReceiverChains.Add(new global::Whatsapp.SessionStructure.Types.Chain
+        {
+            SenderRatchetKey = Google.Protobuf.ByteString.CopyFrom(PreKeySignalMessage.TagKey(bobSpk.KeyPair.PublicKey)),
+            ChainKey = new global::Whatsapp.SessionStructure.Types.Chain.Types.ChainKey
+            {
+                Index = 0,
+                Key = Google.Protobuf.ByteString.CopyFrom(new byte[32])
+            },
+            MessageKeys =
+            {
+                new global::Whatsapp.SessionStructure.Types.Chain.Types.MessageKey
+                {
+                    Index = 0,
+                    CipherKey = Google.Protobuf.ByteString.CopyFrom(new byte[32]),
+                    MacKey = Google.Protobuf.ByteString.CopyFrom(new byte[32]),
+                    Iv = Google.Protobuf.ByteString.CopyFrom(new byte[8])
+                }
+            }
+        });
+        Assert.ThrowsException<InvalidDataException>(() =>
+            SignalStateCodec.DeserializeSession(Google.Protobuf.MessageExtensions.ToByteArray(badMk)));
+
+        // SenderKeyRecord: 0x05-tagged signing public key + seed length validation
+        var sender = new SenderKeyRecord();
+        SenderKeyCipher.CreateDistribution(sender);
+        byte[] skBytes = SignalStateCodec.SerializeSenderKeyRecord(sender);
+        var skProto = global::Whatsapp.SenderKeyRecordStructure.Parser.ParseFrom(skBytes);
+        Assert.AreEqual(33, skProto.SenderKeyStates[0].SenderSigningKey.Public.Length);
+        Assert.AreEqual(0x05, skProto.SenderKeyStates[0].SenderSigningKey.Public[0]);
+
+        var badSkSeed = skProto.Clone();
+        badSkSeed.SenderKeyStates[0].SenderChainKey.Seed = Google.Protobuf.ByteString.CopyFrom(new byte[16]);
+        Assert.ThrowsException<InvalidDataException>(() =>
+            SignalStateCodec.DeserializeSenderKeyRecord(Google.Protobuf.MessageExtensions.ToByteArray(badSkSeed)));
     }
 }

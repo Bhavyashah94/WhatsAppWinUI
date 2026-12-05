@@ -109,4 +109,61 @@ public sealed class SenderKeyTests
         byte[] latestMsg = SenderKeyCipher.Encrypt(sender, "after-rotation"u8);
         CollectionAssert.AreEqual("after-rotation"u8.ToArray(), SenderKeyCipher.Decrypt(receiver, latestMsg));
     }
+
+    [TestMethod]
+    public void Parse_RejectsMissingRequiredFields()
+    {
+        // SenderKeyDistributionMessage missing id (only iteration=0, chainKey=32B, signingKey=33B)
+        byte[] chain = Enumerable.Repeat((byte)0x41, 32).ToArray();
+        byte[] signPub33 = new byte[33];
+        signPub33[0] = 0x05;
+
+        using (var ms = new MemoryStream())
+        {
+            ms.WriteByte(0x33);
+            var cos = new Google.Protobuf.CodedOutputStream(ms);
+            cos.WriteTag(2, Google.Protobuf.WireFormat.WireType.Varint);
+            cos.WriteUInt32(0);
+            cos.WriteTag(3, Google.Protobuf.WireFormat.WireType.LengthDelimited);
+            cos.WriteBytes(Google.Protobuf.ByteString.CopyFrom(chain));
+            cos.WriteTag(4, Google.Protobuf.WireFormat.WireType.LengthDelimited);
+            cos.WriteBytes(Google.Protobuf.ByteString.CopyFrom(signPub33));
+            cos.Flush();
+            Assert.ThrowsException<InvalidDataException>(() => SenderKeyDistributionMessage.Parse(ms.ToArray()));
+        }
+
+        // SenderKeyDistributionMessage missing iteration (only id=1, chainKey=32B, signingKey=33B)
+        using (var ms = new MemoryStream())
+        {
+            ms.WriteByte(0x33);
+            var cos = new Google.Protobuf.CodedOutputStream(ms);
+            cos.WriteTag(1, Google.Protobuf.WireFormat.WireType.Varint);
+            cos.WriteUInt32(1);
+            cos.WriteTag(3, Google.Protobuf.WireFormat.WireType.LengthDelimited);
+            cos.WriteBytes(Google.Protobuf.ByteString.CopyFrom(chain));
+            cos.WriteTag(4, Google.Protobuf.WireFormat.WireType.LengthDelimited);
+            cos.WriteBytes(Google.Protobuf.ByteString.CopyFrom(signPub33));
+            cos.Flush();
+            Assert.ThrowsException<InvalidDataException>(() => SenderKeyDistributionMessage.Parse(ms.ToArray()));
+        }
+
+        // SenderKeyMessage with empty protobuf body (65 bytes: version + 64B signature)
+        byte[] emptyBodyMsg = new byte[65];
+        emptyBodyMsg[0] = 0x33;
+        Assert.ThrowsException<InvalidDataException>(() => SenderKeyMessage.Parse(emptyBodyMsg));
+
+        // SenderKeyMessage missing ciphertext (id + iteration only)
+        using (var ms = new MemoryStream())
+        {
+            ms.WriteByte(0x33);
+            var cos = new Google.Protobuf.CodedOutputStream(ms);
+            cos.WriteTag(1, Google.Protobuf.WireFormat.WireType.Varint);
+            cos.WriteUInt32(1);
+            cos.WriteTag(2, Google.Protobuf.WireFormat.WireType.Varint);
+            cos.WriteUInt32(0);
+            cos.Flush();
+            ms.Write(new byte[64]);
+            Assert.ThrowsException<InvalidDataException>(() => SenderKeyMessage.Parse(ms.ToArray()));
+        }
+    }
 }

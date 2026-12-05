@@ -234,4 +234,56 @@ public class SignalProtocolTests
         byte[] result = SignalCipher.UnpadWhatsAppMessage(empty, version: 2);
         Assert.AreEqual(0, result.Length);
     }
+
+    [TestMethod]
+    public void TestPreKeySignalMessage_V4_PQXDH_RoundTripSerialization()
+    {
+        var pkmsg = new PreKeySignalMessage
+        {
+            Version = 4,
+            PreKeyId = 77,
+            BaseKey = Enumerable.Repeat((byte)0x11, 32).ToArray(),
+            IdentityKey = Enumerable.Repeat((byte)0x22, 32).ToArray(),
+            MessageBytes = new byte[] { 0x44, 1, 2, 3 },
+            RegistrationId = 555,
+            SignedPreKeyId = 88,
+            KyberPreKeyId = 999,
+            KyberCiphertext = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }
+        };
+
+        byte[] serialized = pkmsg.Serialize();
+        Assert.AreEqual(0x44, serialized[0]); // (4 << 4) | 4
+
+        var parsed = PreKeySignalMessage.Parse(serialized);
+        Assert.AreEqual((byte)4, parsed.Version);
+        Assert.AreEqual(pkmsg.KyberPreKeyId, parsed.KyberPreKeyId);
+        CollectionAssert.AreEqual(pkmsg.KyberCiphertext, parsed.KyberCiphertext);
+        Assert.AreEqual(pkmsg.RegistrationId, parsed.RegistrationId);
+        Assert.AreEqual(pkmsg.SignedPreKeyId, parsed.SignedPreKeyId);
+    }
+
+    [TestMethod]
+    public void TestPreKeySignalMessage_MissingRequiredFields_ThrowsInvalidDataException()
+    {
+        // Only version byte 0x33, no protobuf fields
+        Assert.ThrowsException<InvalidDataException>(() => PreKeySignalMessage.Parse(new byte[] { 0x33 }));
+    }
+
+    [TestMethod]
+    public void TestSignalMessage_MissingRequiredFields_ThrowsInvalidDataException()
+    {
+        // Version byte 0x33 + 8-byte MAC, no protobuf fields
+        Assert.ThrowsException<InvalidDataException>(() => SignalMessage.Parse(new byte[9] { 0x33, 1, 2, 3, 4, 5, 6, 7, 8 }));
+    }
+
+    [TestMethod]
+    public void TestSignalMessage_SerializeShortMac_ThrowsArgumentException()
+    {
+        var msg = new SignalMessage
+        {
+            RatchetKey = new byte[32],
+            Ciphertext = new byte[] { 1, 2, 3 }
+        };
+        Assert.ThrowsException<ArgumentException>(() => msg.Serialize(new byte[7]));
+    }
 }

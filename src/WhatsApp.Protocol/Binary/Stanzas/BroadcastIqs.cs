@@ -69,7 +69,9 @@ public static class BroadcastIqs
         IReadOnlyList<(Jid DeviceJid, string EncType, byte[] SkdmCiphertext)>? skdmTargets = null,
         string? addressingMode = "lid",
         byte[]? deviceIdentityBytes = null,
-        ReportingTokenResult? reportingToken = null)
+        ReportingTokenResult? reportingToken = null,
+        string? phash = null,
+        IReadOnlyDictionary<string, Jid>? peerRecipientPns = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(messageId);
         ArgumentNullException.ThrowIfNull(recipients);
@@ -81,16 +83,25 @@ public static class BroadcastIqs
         }
 
         var participantNodes = new List<Node>(recipients.Count + (skdmTargets?.Count ?? 0));
-        var skdmUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var skdmPrimaryUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (skdmTargets is { Count: > 0 })
         {
             foreach (var (devJid, encType, skdmCt) in skdmTargets)
             {
-                skdmUsers.Add(devJid.ToNonAdString());
+                var toAttrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["jid"] = devJid };
+                if (devJid.Device == 0)
+                {
+                    string bareStr = devJid.ToNonAdString();
+                    skdmPrimaryUsers.Add(bareStr);
+                    if (peerRecipientPns is not null && peerRecipientPns.TryGetValue(bareStr, out Jid pn))
+                    {
+                        toAttrs["peer_recipient_pn"] = pn.ToNonAd();
+                    }
+                }
                 participantNodes.Add(new Node(
                     "to",
-                    new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["jid"] = devJid },
+                    toAttrs,
                     new[] { MessageStanzas.BuildEncryptedEncNode(encType, skdmCt, mediaType: null, hideDecryptFail: false) }));
             }
         }
@@ -98,9 +109,15 @@ public static class BroadcastIqs
         foreach (Jid user in recipients)
         {
             Jid bare = user.ToNonAd();
-            if (!skdmUsers.Contains(bare.ToString()))
+            string bareStr = bare.ToString();
+            if (!skdmPrimaryUsers.Contains(bareStr))
             {
-                participantNodes.Add(new Node("to", new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["jid"] = bare }));
+                var toAttrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["jid"] = bare };
+                if (peerRecipientPns is not null && peerRecipientPns.TryGetValue(bareStr, out Jid pn))
+                {
+                    toAttrs["peer_recipient_pn"] = pn.ToNonAd();
+                }
+                participantNodes.Add(new Node("to", toAttrs));
             }
         }
 
@@ -108,11 +125,12 @@ public static class BroadcastIqs
         string? mediaType = MessageStanzas.ClassifyMediaType(message);
         bool hideDecryptFail = MessageStanzas.ShouldHideDecryptFail(message);
 
-        var children = new List<Node>
+        var children = new List<Node>();
+        if (participantNodes.Count > 0)
         {
-            new("participants", participantNodes.ToArray()),
-            MessageStanzas.BuildEncryptedEncNode("skmsg", skmsgCiphertext, mediaType, hideDecryptFail)
-        };
+            children.Add(new("participants", participantNodes.ToArray()));
+        }
+        children.Add(MessageStanzas.BuildEncryptedEncNode("skmsg", skmsgCiphertext, mediaType, hideDecryptFail));
         if (deviceIdentityBytes is { Length: > 0 })
         {
             children.Add(new Node("device-identity", deviceIdentityBytes));
@@ -128,6 +146,10 @@ public static class BroadcastIqs
             ["to"] = broadcastListJid.ToNonAd(),
             ["type"] = stanzaType
         };
+        if (!string.IsNullOrEmpty(phash))
+        {
+            attrs["phash"] = phash;
+        }
         if (!string.IsNullOrEmpty(addressingMode))
         {
             attrs["addressing_mode"] = addressingMode;
@@ -145,6 +167,10 @@ public static class BroadcastIqs
         ArgumentNullException.ThrowIfNull(targetMessageKey);
         ArgumentNullException.ThrowIfNull(encPayloadWithTag);
         ArgumentNullException.ThrowIfNull(iv12);
+        if (iv12.Length != 12)
+        {
+            throw new ArgumentException("Comment encryption IV must be 12 bytes.", nameof(iv12));
+        }
         var msg = new Message
         {
             EncCommentMessage = new Message.Types.EncCommentMessage

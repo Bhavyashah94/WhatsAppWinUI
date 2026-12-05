@@ -147,4 +147,45 @@ public sealed class GroupCallMediaEngineTests
         CollectionAssert.AreEqual(screenIdr, decScreen.Frame.AnnexBOrAccessUnit);
         Assert.AreEqual(sender.LocalScreenShareSsrc, decScreen.Header.Ssrc);
     }
+
+    [TestMethod]
+    public void GroupMediaSession_ThreePartySframeFanout_DecryptsForAllReceivers()
+    {
+        Jid charlieBare = Jid.Lid("333333333333333");
+        Jid charlieDev = Jid.LidDevice("333333333333333", 0);
+
+        var alice = new GroupMediaSession("GRP-3", Creator, AliceDev, enableSframe: true);
+        var bob = new GroupMediaSession("GRP-3", Creator, BobDev, enableSframe: true);
+        var charlie = new GroupMediaSession("GRP-3", Creator, charlieDev, enableSframe: true);
+
+        byte[] epoch1 = CallCrypto.GenerateCallKey();
+        var roster = new GroupCallUpdate("GRP-3", Creator, null, 1, "video", 32, true, true, false,
+        [
+            new GroupCallParticipant(Creator, [new GroupCallDevice(AliceDev, Pid: 1)], State: "connected"),
+            new GroupCallParticipant(BobBare, [new GroupCallDevice(BobDev, Pid: 2)], State: "connected"),
+            new GroupCallParticipant(charlieBare, [new GroupCallDevice(charlieDev, Pid: 3)], State: "connected"),
+        ]);
+
+        Assert.AreEqual(GroupStateApply.Applied, alice.ApplyGroupUpdate(roster));
+        Assert.AreEqual(GroupStateApply.Applied, bob.ApplyGroupUpdate(roster));
+        Assert.AreEqual(GroupStateApply.Applied, charlie.ApplyGroupUpdate(roster));
+
+        Assert.AreEqual(GroupEpochApply.Installed, alice.ApplyRawEpoch(1, epoch1));
+        Assert.AreEqual(GroupEpochApply.Installed, bob.ApplyRawEpoch(1, epoch1));
+        Assert.AreEqual(GroupEpochApply.Installed, charlie.ApplyRawEpoch(1, epoch1));
+
+        byte[] opus = "three-party-group-audio"u8.ToArray();
+        byte[] rtpAudio = alice.ProtectAudioPacket(new AudioFrame(opus))!;
+        ParticipantAudioOutput bobAud = bob.UnprotectAudio(rtpAudio)!;
+        ParticipantAudioOutput charlieAud = charlie.UnprotectAudio(rtpAudio)!;
+        CollectionAssert.AreEqual(opus, bobAud.Frame.EncodedPayload);
+        CollectionAssert.AreEqual(opus, charlieAud.Frame.EncodedPayload);
+
+        byte[] idr = [0x00, 0x00, 0x00, 0x01, 0x65, 0x11, 0x22];
+        byte[] rtpVideo = alice.ProtectVideoPacket(new VideoFrame(idr, 90_000, IsKeyframe: true))!;
+        ParticipantVideoOutput bobVid = bob.UnprotectVideo(rtpVideo)!;
+        ParticipantVideoOutput charlieVid = charlie.UnprotectVideo(rtpVideo)!;
+        CollectionAssert.AreEqual(idr, bobVid.Frame.AnnexBOrAccessUnit);
+        CollectionAssert.AreEqual(idr, charlieVid.Frame.AnnexBOrAccessUnit);
+    }
 }

@@ -1,24 +1,10 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using System.Net.NetworkInformation;
 using System.Net.WebSockets;
 using WhatsApp.Protocol.Abstractions;
 
 namespace WhatsApp.Transport;
-
-public enum TransportDisconnectKind
-{
-    None = 0,
-    LocalDisconnect = 1,
-    ServerClose = 2,
-    StreamEnded = 3,
-    ReadError = 4
-}
-
-public sealed record TransportDisconnectReason(
-    TransportDisconnectKind Kind,
-    WebSocketCloseStatus? CloseStatus = null,
-    string? Description = null,
-    string? ErrorMessage = null);
 
 /// <summary>
 /// Pooled <see cref="Pipe"/>-backed duplex WebSocket transport matching <c>tokio-transport</c> semantics.
@@ -40,13 +26,17 @@ public sealed class WebSocketTransport : ITransport
     private int _disposed;
     private TransportDisconnectReason? _disconnectReason;
 
-    internal WebSocketTransport(WebSocket ws, PipeOptions? pipeOptions = null)
+    internal WebSocketTransport(WebSocket ws, PipeOptions? pipeOptions = null, bool watchNetworkAvailability = true)
     {
         _ws = ws ?? throw new ArgumentNullException(nameof(ws));
         _pipe = new Pipe(pipeOptions ?? new PipeOptions(
             pauseWriterThreshold: DefaultPauseWriterThreshold,
             resumeWriterThreshold: DefaultResumeWriterThreshold,
             useSynchronizationContext: false));
+        if (watchNetworkAvailability)
+        {
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+        }
         _pumpTask = Task.Run(PumpReceiveLoopAsync);
     }
 
@@ -131,6 +121,7 @@ public sealed class WebSocketTransport : ITransport
 
         if (_ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
+            bool closeStalled = false;
             using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             closeCts.CancelAfter(TimeSpan.FromSeconds(2));
             try
@@ -150,7 +141,13 @@ public sealed class WebSocketTransport : ITransport
             }
             catch
             {
-                // Best-effort close handshake during disconnect.
+                closeStalled = true;
+            }
+
+            if (closeStalled)
+            {
+                try { _ws.Abort(); } catch { }
+                try { await _pumpCts.CancelAsync().ConfigureAwait(false); } catch { }
             }
         }
     }
@@ -162,6 +159,7 @@ public sealed class WebSocketTransport : ITransport
             return;
         }
 
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         Interlocked.Exchange(ref _closed, 1);
         await _pumpCts.CancelAsync().ConfigureAwait(false);
 
@@ -259,17 +257,37 @@ public sealed class WebSocketTransport : ITransport
             await _pipe.Writer.CompleteAsync(completionError).ConfigureAwait(false);
         }
     }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (e.IsAvailable || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _closed, 1) != 0)
+        {
+            return;
+        }
+
+        Interlocked.CompareExchange(
+            ref _disconnectReason,
+            new TransportDisconnectReason(TransportDisconnectKind.NetworkOffline),
+            null);
+        try { _pumpCts.Cancel(); } catch { }
+        try { _ws.Abort(); } catch { }
+    }
 }
 
 public sealed class WebSocketTransportFactory : ITransportFactory
 {
-    private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
+    public const string DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
     private readonly Func<Uri, CancellationToken, Task<ITransport>> _dialer;
     private readonly TimeSpan _staggerDelay;
 
-    public WebSocketTransportFactory()
-        : this(DialClientWebSocketAsync, TimeSpan.Zero)
+    public WebSocketTransportFactory(string? userAgent = null)
+        : this((uri, ct) => DialClientWebSocketAsync(uri, string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent, ct), TimeSpan.Zero)
     {
     }
 
@@ -374,11 +392,11 @@ public sealed class WebSocketTransportFactory : ITransportFactory
         }
     }
 
-    private static async Task<ITransport> DialClientWebSocketAsync(Uri uri, CancellationToken ct)
+    private static async Task<ITransport> DialClientWebSocketAsync(Uri uri, string userAgent, CancellationToken ct)
     {
         var ws = new ClientWebSocket();
         ws.Options.SetRequestHeader("Origin", WhatsAppEndpointBuilder.DefaultOrigin);
-        ws.Options.SetRequestHeader("User-Agent", UserAgent);
+        ws.Options.SetRequestHeader("User-Agent", userAgent);
         try
         {
             await ws.ConnectAsync(uri, ct).ConfigureAwait(false);

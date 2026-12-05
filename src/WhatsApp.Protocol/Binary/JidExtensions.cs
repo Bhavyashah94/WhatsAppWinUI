@@ -11,7 +11,8 @@ public static class JidExtensions
 
     public static bool IsGroup(this Jid jid) => jid.Server == Server.Group;
 
-    public static bool IsHosted(this Jid jid) => jid.Server is Server.Hosted or Server.HostedLid;
+    public static bool IsHosted(this Jid jid) =>
+        jid.Server is Server.Hosted or Server.HostedLid || jid.Device == 99;
 
     /// <summary>
     /// Formats a JID as the canonical Signal store address (<c>{user}:{device}@{server}</c>),

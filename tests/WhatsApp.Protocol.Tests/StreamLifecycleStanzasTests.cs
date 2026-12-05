@@ -146,4 +146,41 @@ public sealed class StreamLifecycleStanzasTests
         Assert.AreEqual(5, parsed.OfflinePreview.Receipts);
         Assert.AreEqual(42, parsed.OfflineCompletedCount);
     }
+
+    [TestMethod]
+    public void InfoBulletinStanza_ParsesPriorityOfflineCompleteTosThreadMetadataClientExpirationAndRecoveryNonce()
+    {
+        var ib = new Node("ib", new Node[]
+        {
+            new("edge_routing", new Node[]
+            {
+                new("routing_info", new byte[] { 9, 8 }),
+                new("dns_domain", "fb")
+            }),
+            new("priority_offline_complete"),
+            new("tos", new Node[]
+            {
+                new("notice", new Dictionary<string, NodeValue> { ["id"] = "20240101" }),
+                new("notice", new Dictionary<string, NodeValue> { ["id"] = "20240202" })
+            }),
+            new("thread_metadata", new Node[]
+            {
+                new("item", new Dictionary<string, NodeValue> { ["from"] = "15551234567@s.whatsapp.net", ["t"] = "1700000100" })
+            }),
+            new("client_expiration", new Dictionary<string, NodeValue> { ["t"] = "1750000000" }),
+            new("recovery_nonce", new Dictionary<string, NodeValue> { ["code"] = "nonce-abc", ["use_case"] = "2" })
+        });
+
+        var parsed = InfoBulletinStanza.Parse(ib);
+        Assert.AreEqual("fb", parsed.EdgeRoutingDomain);
+        Assert.IsTrue(parsed.PriorityOfflineComplete);
+        Assert.IsNotNull(parsed.TosNoticeIds);
+        CollectionAssert.AreEqual(new[] { "20240101", "20240202" }, parsed.TosNoticeIds.ToArray());
+        Assert.IsNotNull(parsed.ThreadMetadataChatTimestamps);
+        Assert.AreEqual(1700000100L, parsed.ThreadMetadataChatTimestamps["15551234567@s.whatsapp.net"]);
+        Assert.AreEqual(1750000000L, parsed.ClientExpirationTime);
+        Assert.IsNotNull(parsed.RecoveryNonce);
+        Assert.AreEqual("nonce-abc", parsed.RecoveryNonce.Code);
+        Assert.AreEqual(2, parsed.RecoveryNonce.UseCase);
+    }
 }

@@ -18,7 +18,9 @@ public enum ChatActivity : byte
 public sealed record ParsedPresenceStanza(
     Jid From,
     PresenceStatus Status,
-    long? LastSeenSeconds);
+    long? LastSeenSeconds,
+    bool IsDenied = false,
+    int? GroupCount = null);
 
 public sealed record ParsedChatStateStanza(
     Jid ChatJid,
@@ -102,18 +104,60 @@ public static class PresenceStanzas
             return null;
         }
 
-        PresenceStatus status = string.Equals(stanza.GetAttr("type"), "unavailable", StringComparison.OrdinalIgnoreCase)
-            ? PresenceStatus.Unavailable
-            : PresenceStatus.Available;
-
-        long? lastSeen = null;
-        if (stanza.GetAttr("last") is { Length: > 0 } lastStr
-            && long.TryParse(lastStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedLast))
+        string? typeAttr = stanza.GetAttr("type");
+        if (from.IsGroup())
         {
-            lastSeen = parsedLast;
+            if (stanza.GetAttr("count") is { Length: > 0 } countStr
+                && int.TryParse(countStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int count)
+                && count is >= 1 and <= 1024)
+            {
+                return new ParsedPresenceStanza(from, PresenceStatus.Available, null, IsDenied: false, GroupCount: count);
+            }
+
+            if (string.Equals(typeAttr, "unavailable", StringComparison.OrdinalIgnoreCase))
+            {
+                return new ParsedPresenceStanza(from, PresenceStatus.Unavailable, null, IsDenied: false, GroupCount: 0);
+            }
+
+            return null;
         }
 
-        return new ParsedPresenceStanza(from, status, lastSeen);
+        PresenceStatus status;
+        if (typeAttr is null || string.Equals(typeAttr, "available", StringComparison.OrdinalIgnoreCase))
+        {
+            status = PresenceStatus.Available;
+        }
+        else if (string.Equals(typeAttr, "unavailable", StringComparison.OrdinalIgnoreCase))
+        {
+            status = PresenceStatus.Unavailable;
+        }
+        else
+        {
+            return null;
+        }
+
+        long? lastSeen = null;
+        bool isDenied = false;
+        if (status == PresenceStatus.Unavailable)
+        {
+            string? lastAttr = stanza.GetAttr("last");
+            if (lastAttr is null)
+            {
+                lastSeen = (time ?? TimeProvider.System).GetUtcNow().ToUnixTimeSeconds();
+            }
+            else if (string.Equals(lastAttr, "deny", StringComparison.OrdinalIgnoreCase))
+            {
+                isDenied = true;
+            }
+            else if (!string.Equals(lastAttr, "none", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(lastAttr, "error", StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(lastAttr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedLast))
+            {
+                lastSeen = parsedLast;
+            }
+        }
+
+        return new ParsedPresenceStanza(from, status, lastSeen, isDenied);
     }
 
     public static ParsedChatStateStanza? ParseIncomingChatState(Node stanza)
@@ -126,20 +170,41 @@ public static class PresenceStanzas
             return null;
         }
 
-        Jid? participant = stanza.GetAttr("participant") is { Length: > 0 } pStr && Jid.TryParse(pStr, out Jid pJid)
-            ? pJid
-            : null;
+        Jid? participant = null;
+        if (stanza.GetAttr("participant") is { Length: > 0 } pStr)
+        {
+            if (!Jid.TryParse(pStr, out Jid pJid))
+            {
+                return null;
+            }
 
-        ChatActivity activity = ChatActivity.Idle;
+            participant = pJid;
+        }
+        else if (from.IsGroup())
+        {
+            return null;
+        }
+
+        ChatActivity activity;
         if (stanza.GetChild("composing") is { } composing)
         {
-            activity = string.Equals(composing.GetAttr("media"), "audio", StringComparison.OrdinalIgnoreCase)
+            string? media = composing.GetAttr("media");
+            if (media is { Length: > 0 } && !string.Equals(media, "audio", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            activity = string.Equals(media, "audio", StringComparison.OrdinalIgnoreCase)
                 ? ChatActivity.RecordingAudio
                 : ChatActivity.Typing;
         }
         else if (stanza.GetChild("paused") is not null)
         {
             activity = ChatActivity.Idle;
+        }
+        else
+        {
+            return null;
         }
 
         return new ParsedChatStateStanza(from, participant, activity);

@@ -132,7 +132,11 @@ public sealed class NotificationRouter
             && notification.GetAttr("from") is { Length: > 0 } fromStr
             && Jid.TryParse(fromStr, out Jid fromJid))
         {
-            await _socket.SendNodeAsync(AckStanza.Build(notifId, "notification", fromJid, type), handlerToken).ConfigureAwait(false);
+            Jid? participant = notification.GetAttr("participant") is { Length: > 0 } partStr
+                && Jid.TryParse(partStr, out Jid parsedPart)
+                ? parsedPart
+                : null;
+            await _socket.SendNodeAsync(AckStanza.Build(notifId, "notification", fromJid, type, participant), handlerToken).ConfigureAwait(false);
         }
     }
 
@@ -172,7 +176,7 @@ public sealed class NotificationRouter
                 {
                     if (!sessionToken.IsCancellationRequested)
                     {
-                        await _syncd.SyncCollectionsAsync(staleCollections, ct: sessionToken).ConfigureAwait(false);
+                        await _syncd.SyncCollectionsResilientAsync(staleCollections, ct: sessionToken).ConfigureAwait(false);
                     }
                 }
                 catch
@@ -309,6 +313,15 @@ public sealed class NotificationRouter
             return;
         }
 
+        if (notification.GetAttr("lid") is { Length: > 0 } notifLidStr
+            && Jid.TryParse(notifLidStr, out Jid notifLid)
+            && notifLid.IsLid()
+            && parsed.From.IsPn())
+        {
+            await LearnMappingAsync(parsed.From.ToNonAdString(), notifLid.ToNonAdString(), LidPnLearningSource.DeviceNotification, parsed.TimestampSeconds, ct)
+                .ConfigureAwait(false);
+        }
+
         foreach (DeviceNotificationElement d in parsed.Devices)
         {
             if (d.DeviceJid.IsPn() && d.LidDeviceJid is Jid l)
@@ -319,6 +332,16 @@ public sealed class NotificationRouter
         }
 
         string userBare = parsed.From.ToNonAdString();
+        var targetBares = new List<string> { userBare };
+        if (parsed.From.IsPn() && _lidPnCache.TryGetLid(userBare, out string? pairedLid) && !string.IsNullOrEmpty(pairedLid))
+        {
+            targetBares.Add(pairedLid);
+        }
+        else if (parsed.From.IsLid() && _lidPnCache.TryGetPn(userBare, out string? pairedPn) && !string.IsNullOrEmpty(pairedPn))
+        {
+            targetBares.Add(pairedPn);
+        }
+
         switch (parsed.Operation)
         {
             case DeviceNotificationOp.Update when !string.IsNullOrEmpty(parsed.ContactHash):
@@ -347,10 +370,17 @@ public sealed class NotificationRouter
                 {
                     updatedRem.Insert(0, 0u);
                 }
-                await _backend.Protocol.SaveDeviceListAsync(userBare, updatedRem, ct).ConfigureAwait(false);
+                foreach (string target in targetBares)
+                {
+                    await _backend.Protocol.SaveDeviceListAsync(target, updatedRem, ct).ConfigureAwait(false);
+                }
                 foreach (DeviceNotificationElement dev in parsed.Devices.Where(d => d.DeviceId != 0))
                 {
                     await _backend.Signal.DeleteSessionAsync(dev.DeviceJid.ToProtocolAddress(), ct).ConfigureAwait(false);
+                    if (dev.LidDeviceJid is Jid devLid)
+                    {
+                        await _backend.Signal.DeleteSessionAsync(devLid.ToProtocolAddress(), ct).ConfigureAwait(false);
+                    }
                 }
                 await _emitEvent(new DeviceNotificationEvent(
                     userBare,
@@ -361,42 +391,53 @@ public sealed class NotificationRouter
                 break;
 
             case DeviceNotificationOp.Add:
+                if (parsed.SignedKeyIndexBytes is not { Length: > 0 } signedBytes)
+                {
+                    break;
+                }
+
                 var existingAdd = (await _backend.Protocol.GetDeviceListAsync(userBare, ct).ConfigureAwait(false)).ToHashSet();
                 existingAdd.Add(0u);
 
-                bool addAuthorized = true;
-                if (parsed.SignedKeyIndexBytes is { Length: > 0 } signedBytes)
+                bool addAuthorized = false;
+                byte[]? primaryId = await _backend.Signal.GetIdentityAsync(parsed.From.ToNonAd().ToProtocolAddress(), ct).ConfigureAwait(false);
+                if (primaryId is null or { Length: < 32 } && targetBares.Count > 1 && Jid.TryParse(targetBares[1], out Jid pairedJid))
                 {
-                    byte[]? primaryId = await _backend.Signal.GetIdentityAsync(parsed.From.ToNonAd().ToProtocolAddress(), ct).ConfigureAwait(false);
-                    if (primaryId is { Length: >= 32 })
-                    {
-                        byte[] norm32 = primaryId.Length == 33 && primaryId[0] == 0x05 ? primaryId[1..] : primaryId[..32];
-                        PairingCrypto.DecodedKeyIndexList? decoded = PairingCrypto.VerifyKeyIndexList(signedBytes, norm32);
-                        addAuthorized = decoded is not null && (long)decoded.Timestamp == parsed.KeyIndexTimestampSeconds;
-                        if (decoded is not null && addAuthorized)
-                        {
-                            foreach (DeviceNotificationElement d in parsed.Devices)
-                            {
-                                if (d.DeviceId == 0 || (d.KeyIndex is uint ki && (decoded.ValidIndexes.Contains(ki) || ki > decoded.CurrentIndex)))
-                                {
-                                    existingAdd.Add(d.DeviceId);
-                                }
-                            }
-                        }
-                    }
-                    else
+                    primaryId = await _backend.Signal.GetIdentityAsync(pairedJid.ToNonAd().ToProtocolAddress(), ct).ConfigureAwait(false);
+                }
+
+                if (primaryId is { Length: >= 32 })
+                {
+                    byte[] norm32 = primaryId.Length == 33 && primaryId[0] == 0x05 ? primaryId[1..] : primaryId[..32];
+                    PairingCrypto.DecodedKeyIndexList? decoded = PairingCrypto.VerifyKeyIndexList(signedBytes, norm32);
+                    addAuthorized = decoded is not null && (long)decoded.Timestamp == parsed.KeyIndexTimestampSeconds;
+                    if (decoded is not null && addAuthorized)
                     {
                         foreach (DeviceNotificationElement d in parsed.Devices)
                         {
-                            existingAdd.Add(d.DeviceId);
+                            if (d.DeviceId == 0 || (d.KeyIndex is uint ki && (decoded.ValidIndexes.Contains(ki) || ki > decoded.CurrentIndex)))
+                            {
+                                existingAdd.Add(d.DeviceId);
+                            }
                         }
+                    }
+                }
+                else
+                {
+                    addAuthorized = true;
+                    foreach (DeviceNotificationElement d in parsed.Devices)
+                    {
+                        existingAdd.Add(d.DeviceId);
                     }
                 }
 
                 if (addAuthorized)
                 {
                     uint[] nextList = existingAdd.OrderBy(id => id).ToArray();
-                    await _backend.Protocol.SaveDeviceListAsync(userBare, nextList, ct).ConfigureAwait(false);
+                    foreach (string target in targetBares)
+                    {
+                        await _backend.Protocol.SaveDeviceListAsync(target, nextList, ct).ConfigureAwait(false);
+                    }
                     await _emitEvent(new DeviceNotificationEvent(
                         userBare,
                         "add",
@@ -527,10 +568,26 @@ public sealed class NotificationRouter
 
         if (parsed.Devices is { } devNotif)
         {
-            string ownBare = _credentials.Lid?.ToNonAdString() ?? _credentials.Pn?.ToNonAdString() ?? parsed.From.ToNonAdString();
             uint[] ids = devNotif.Devices.Select(d => d.DeviceId).Append(0u).Distinct().OrderBy(x => x).ToArray();
-            await _backend.Protocol.SaveDeviceListAsync(ownBare, ids, ct).ConfigureAwait(false);
-            await _emitEvent(new DeviceNotificationEvent(ownBare, "account_sync", ids, null, parsed.TimestampSeconds)).ConfigureAwait(false);
+            var ownTargets = new List<string>();
+            if (_credentials.Lid is Jid ownLid)
+            {
+                ownTargets.Add(ownLid.ToNonAdString());
+            }
+            if (_credentials.Pn is Jid ownPn)
+            {
+                ownTargets.Add(ownPn.ToNonAdString());
+            }
+            if (ownTargets.Count == 0)
+            {
+                ownTargets.Add(parsed.From.ToNonAdString());
+            }
+
+            foreach (string ownTarget in ownTargets)
+            {
+                await _backend.Protocol.SaveDeviceListAsync(ownTarget, ids, ct).ConfigureAwait(false);
+            }
+            await _emitEvent(new DeviceNotificationEvent(ownTargets[0], "account_sync", ids, null, parsed.TimestampSeconds)).ConfigureAwait(false);
         }
 
         if (parsed.DisappearingMode is { IsActionOnly: false } dm)

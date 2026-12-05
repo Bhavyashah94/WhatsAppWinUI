@@ -329,6 +329,19 @@ public static class PairingCrypto
     }
 
     /// <summary>
+    /// Returns a copy of <paramref name="selfSignedIdentityBytes"/> with <c>accountSignatureKey</c>
+    /// cleared for the <c>pair-device-sign</c> wire stanza (matching WhatsApp Web's
+    /// <c>WAWebHandlePairSuccess</c>, which persists the full identity locally and omits
+    /// <c>accountSignatureKey</c> on the wire).
+    /// </summary>
+    public static byte[] StripAccountSignatureKey(ReadOnlySpan<byte> selfSignedIdentityBytes)
+    {
+        var signedIdentity = ADVSignedDeviceIdentity.Parser.ParseFrom(selfSignedIdentityBytes);
+        signedIdentity.ClearAccountSignatureKey();
+        return signedIdentity.ToByteArray();
+    }
+
+    /// <summary>
     /// Validates both <c>accountSignature</c> and <c>deviceSignature</c> on a self-signed
     /// <see cref="ADVSignedDeviceIdentity"/> blob against a companion Curve25519 identity public key.
     /// Matches <c>wacore::adv::validate_adv_with_identity_key</c>: the account prefix follows

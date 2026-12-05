@@ -99,8 +99,10 @@ public sealed class BotClient
             : Array.Empty<DynamicAiMode>();
     }
 
+    public const string DefaultCrlName = "whatsapp_simple_signal";
+
     public async Task<BotCertificateRevocationList?> GetBotCertificateRevocationListAsync(
-        string crlName,
+        string crlName = DefaultCrlName,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(crlName);
@@ -232,13 +234,14 @@ public sealed class BotClient
         Message.Types.RequestWelcomeMessageMetadata.Types.WelcomeTrigger? trigger = null,
         Message.Types.RequestWelcomeMessageMetadata.Types.LocalChatState? chatState = null,
         string? messageId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? botDeepLinkToken = null)
     {
         if (!botJid.IsBot())
         {
             throw new ArgumentException($"Expected a bot JID, got '{botJid}'.", nameof(botJid));
         }
-        Message req = RichMessageBuilders.BuildBotRequestWelcomeMessage(trigger, chatState);
+        Message req = RichMessageBuilders.BuildBotRequestWelcomeMessage(trigger, chatState, botDeepLinkToken);
         return _messageSender.SendRichMessageAsync(botJid, req, messageId: messageId, ct: ct);
     }
 

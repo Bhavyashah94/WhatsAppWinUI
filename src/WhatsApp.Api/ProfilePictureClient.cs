@@ -34,10 +34,17 @@ public sealed class ProfilePictureClient
         string? personaId = null,
         int? size = null,
         bool isCommunity = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Jid? parentGroupJid = null)
     {
+        if (targetJid.Server == Server.Broadcast)
+        {
+            return new ProfilePictureLookupResult(ProfilePictureLookupStatus.NotAuthorized);
+        }
+
         Jid bare = targetJid.ToNonAd();
-        byte[]? tcToken = isCommunity
+        bool useCommunityProtocol = isCommunity || parentGroupJid is not null;
+        byte[]? tcToken = useCommunityProtocol
             ? null
             : await _backend.Protocol.GetTcTokenAsync(bare.ToString(), ct).ConfigureAwait(false);
 
@@ -52,9 +59,19 @@ public sealed class ProfilePictureClient
             personaId,
             size,
             tcToken,
-            isCommunity);
+            isCommunity,
+            parentGroupJid: parentGroupJid);
 
-        Node response = await _iqClient.SendIqAsync(iq, IqClient.DefaultTimeout, ct).ConfigureAwait(false);
+        Node response;
+        try
+        {
+            response = await _iqClient.SendIqAsync(iq, IqClient.DefaultTimeout, ct).ConfigureAwait(false);
+        }
+        catch (IqException ex) when (ex.ResponseStanza is not null)
+        {
+            response = ex.ResponseStanza;
+        }
+
         return ProfilePictureIq.ParseGetResponse(response, hadExistingId: !string.IsNullOrEmpty(existingId));
     }
 
@@ -65,7 +82,15 @@ public sealed class ProfilePictureClient
         {
             return inlineBytes;
         }
-        if (string.IsNullOrWhiteSpace(info.Url))
+        string? downloadUrl = info.Url;
+        if (string.IsNullOrWhiteSpace(downloadUrl) && !string.IsNullOrWhiteSpace(info.DirectPath))
+        {
+            downloadUrl = info.DirectPath.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                ? info.DirectPath
+                : "https://pps.whatsapp.net" + (info.DirectPath.StartsWith('/') ? info.DirectPath : "/" + info.DirectPath);
+        }
+
+        if (string.IsNullOrWhiteSpace(downloadUrl))
         {
             return null;
         }
@@ -74,7 +99,7 @@ public sealed class ProfilePictureClient
             throw new InvalidOperationException("IHttpClient is required to download remote profile picture URLs.");
         }
 
-        return await _httpClient.GetBytesAsync(new Uri(info.Url), ct: ct).ConfigureAwait(false);
+        return await _httpClient.GetBytesAsync(new Uri(downloadUrl), ct: ct).ConfigureAwait(false);
     }
 
     public async Task<string?> SetOwnProfilePictureAsync(byte[] jpegBytes, CancellationToken ct = default)

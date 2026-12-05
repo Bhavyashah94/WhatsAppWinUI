@@ -389,7 +389,8 @@ public sealed class CallSignalingClient
     public async Task ToggleWaitingRoomAsync(string callId, Jid creator, bool enabled, string? wrapperId = null, CancellationToken ct = default)
     {
         string id = wrapperId ?? NextWrapperId();
-        _ = await SendAndAwaitCallAckAsync(id, GroupCallStanzas.BuildWaitingRoomToggle(callId, creator, enabled, id), ct).ConfigureAwait(false);
+        Node ack = await SendAndAwaitCallAckAsync(id, GroupCallStanzas.BuildWaitingRoomToggle(callId, creator, enabled, id), ct).ConfigureAwait(false);
+        ThrowIfCallAckError(ack, "waiting_room_toggle");
     }
 
     public Task SendWaitingRoomHeartbeatAsync(string callId, Jid creator, string? wrapperId = null, CancellationToken ct = default) =>
@@ -398,13 +399,24 @@ public sealed class CallSignalingClient
     public async Task AdmitWaitingRoomUserAsync(string callId, Jid creator, Jid user, string? wrapperId = null, CancellationToken ct = default)
     {
         string id = wrapperId ?? NextWrapperId();
-        _ = await SendAndAwaitCallAckAsync(id, GroupCallStanzas.BuildWaitingRoomAdmit(callId, creator, user, id), ct).ConfigureAwait(false);
+        Node ack = await SendAndAwaitCallAckAsync(id, GroupCallStanzas.BuildWaitingRoomAdmit(callId, creator, user, id), ct).ConfigureAwait(false);
+        ThrowIfCallAckError(ack, "waiting_room_admit");
     }
 
     public async Task DenyWaitingRoomUserAsync(string callId, Jid creator, Jid user, string? wrapperId = null, CancellationToken ct = default)
     {
         string id = wrapperId ?? NextWrapperId();
-        _ = await SendAndAwaitCallAckAsync(id, GroupCallStanzas.BuildWaitingRoomDeny(callId, creator, user, id), ct).ConfigureAwait(false);
+        Node ack = await SendAndAwaitCallAckAsync(id, GroupCallStanzas.BuildWaitingRoomDeny(callId, creator, user, id), ct).ConfigureAwait(false);
+        ThrowIfCallAckError(ack, "waiting_room_deny");
+    }
+
+    private static void ThrowIfCallAckError(Node ack, string operation)
+    {
+        string? err = ack.GetAttr("error");
+        if (!string.IsNullOrEmpty(err) && !string.Equals(err, "0", StringComparison.Ordinal))
+        {
+            throw new InvalidDataException($"Call request '{operation}' rejected with error {err}.");
+        }
     }
 
     public Task SetRaiseHandAsync(string callId, Jid to, Jid creator, bool raised, string? wrapperId = null, CancellationToken ct = default) =>

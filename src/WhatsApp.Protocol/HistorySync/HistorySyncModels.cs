@@ -14,6 +14,17 @@ public enum MessageType
     Unknown
 }
 
+public enum MessageStatus
+{
+    Unknown = -1,
+    Error = 0,
+    Pending = 1,
+    ServerAck = 2,
+    DeliveryAck = 3,
+    Read = 4,
+    Played = 5
+}
+
 public sealed record LidPnMappingRecord(string PnJid, string LidJid);
 
 public sealed record PushnameRecord(string Id, string Pushname);
@@ -31,7 +42,8 @@ public sealed record ContactRecord(
     string? Name,
     string? Pushname,
     string? PhoneNumber,
-    bool IsAddressBookContact = false
+    bool IsAddressBookContact = false,
+    string? FirstName = null
 );
 
 public sealed record MessageRecord(
@@ -54,7 +66,9 @@ public sealed record MessageRecord(
     bool IsRevoked = false,
     ulong? FileLength = null,
     string? ReactionsJson = null,
-    string? InteractiveJson = null
+    string? InteractiveJson = null,
+    bool IsStarred = false,
+    MessageStatus Status = MessageStatus.Unknown
 );
 
 public sealed record ChatSummary(
@@ -69,7 +83,25 @@ public sealed record ChatSummary(
     long? DraftTimestampMs = null,
     string? LastMessageText = null,
     MessageType LastMessageType = MessageType.Unknown,
-    bool IsFavorite = false
+    bool IsFavorite = false,
+    bool LastMessageFromMe = false,
+    bool LastMessageIsRevoked = false,
+    string? FirstName = null,
+    bool HasAddressBookName = false,
+    string? ColorJid = null,
+    bool IsSelfChat = false,
+    MessageStatus LastMessageStatus = MessageStatus.Unknown,
+    string? LastMessageSenderName = null,
+    string? LastReactionEmoji = null,
+    string? LastReactionSenderName = null,
+    bool LastReactionFromMe = false,
+    MessageType LastReactionTargetType = MessageType.Unknown,
+    string? LastReactionTargetText = null,
+    long PinnedTimestamp = 0,
+    uint UnreadMentionCount = 0,
+    string? ParentGroupJid = null,
+    string? ParentGroupName = null,
+    bool IsParentGroup = false
 );
 
 public sealed record LabelRecord(
@@ -78,7 +110,17 @@ public sealed record LabelRecord(
     int Color = 0,
     int? PredefinedId = null,
     int? OrderIndex = null,
-    bool Deleted = false
+    bool Deleted = false,
+    bool IsActive = true,
+    int? Type = null
+);
+
+public sealed record HistorySyncChatReaction(
+    string MessageId,
+    string SenderJid,
+    bool FromMe,
+    string Emoji,
+    long TimestampSeconds
 );
 
 public sealed record ConversationRecord(
@@ -87,7 +129,17 @@ public sealed record ConversationRecord(
     uint UnreadCount,
     ulong LastMsgTimestamp,
     bool Archived,
-    IReadOnlyList<MessageRecord> Messages
+    IReadOnlyList<MessageRecord> Messages,
+    bool Pinned = false,
+    long? MuteEndTimestamp = null,
+    string? GroupDescription = null,
+    string? GroupOwner = null,
+    ulong GroupCreation = 0,
+    HistorySyncChatReaction? LastReaction = null,
+    uint PinnedTimestamp = 0,
+    string? ParentGroupJid = null,
+    bool IsParentGroup = false,
+    uint UnreadMentionCount = 0
 );
 
 public sealed record HistorySyncBatch(
@@ -97,5 +149,6 @@ public sealed record HistorySyncBatch(
     IReadOnlyList<LidPnMappingRecord> LidMappings,
     IReadOnlyList<PushnameRecord> Pushnames,
     IReadOnlyList<InlineContactRecord> InlineContacts,
-    IReadOnlyList<ConversationRecord> Conversations
+    IReadOnlyList<ConversationRecord> Conversations,
+    IReadOnlyList<global::Whatsapp.CallLogRecord>? CallLogRecords = null
 );

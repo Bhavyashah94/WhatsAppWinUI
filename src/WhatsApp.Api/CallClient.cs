@@ -375,7 +375,15 @@ public sealed class CallClient : IAsyncDisposable
         {
             throw new KeyNotFoundException($"No active call '{callId}'.");
         }
-        managed.Session.Engine.SetMuted(muted);
+        await managed.Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            managed.Session.Engine.SetMuted(muted);
+        }
+        finally
+        {
+            managed.Gate.Release();
+        }
         await _signaling.SendMuteAsync(callId, managed.Session.PeerJid, managed.Session.CallCreator, muted, ct: ct).ConfigureAwait(false);
     }
 
@@ -401,30 +409,33 @@ public sealed class CallClient : IAsyncDisposable
 
             await _signaling.SendTerminateAsync(callId, managed.Session.PeerJid, managed.Session.CallCreator, reason, ct: ct).ConfigureAwait(false);
             bool fromMe = IsOwnCreator(managed.Session.CallCreator);
-            if (_timeProvider is not null)
+            try
             {
-                try
+                var record = new CallLogRecord
                 {
-                    await _signaling.RecordCallLogAsync(
-                        managed.Session.CallCreator,
-                        callId,
-                        fromMe,
-                        new CallLogRecord
-                        {
-                            CallId = callId,
-                            CallCreatorJid = managed.Session.CallCreator.ToNonAdString(),
-                            IsVideo = managed.Session.IsVideo,
-                            Duration = durationSeconds,
-                            StartTime = _timeProvider.GetUtcNow().ToUnixTimeSeconds(),
-                            CallResult = result,
-                            IsIncoming = fromMe // matches WA Web writer
-                        },
-                        ct).ConfigureAwait(false);
-                }
-                catch (InvalidOperationException)
+                    CallId = callId,
+                    CallCreatorJid = managed.Session.CallCreator.ToNonAdString(),
+                    IsVideo = managed.Session.IsVideo,
+                    Duration = durationSeconds,
+                    StartTime = _timeProvider.GetUtcNow().ToUnixTimeSeconds(),
+                    CallResult = result,
+                    IsIncoming = !fromMe
+                };
+                record.Participants.Add(new CallLogRecord.Types.ParticipantInfo
                 {
-                    // SyncdCoordinator absent in lightweight signaling-only tests
-                }
+                    UserJid = managed.Session.PeerJid.ToNonAdString(),
+                    CallResult = result
+                });
+                await _signaling.RecordCallLogAsync(
+                    managed.Session.CallCreator,
+                    callId,
+                    fromMe,
+                    record,
+                    ct).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException)
+            {
+                // SyncdCoordinator absent in lightweight signaling-only tests
             }
 
             await managed.DisposeAsync().ConfigureAwait(false);
@@ -567,6 +578,7 @@ public sealed class CallClient : IAsyncDisposable
         if (ackUpdate is not null)
         {
             grp.State.ApplyInitialOfferAck(ackUpdate);
+            grp.Media.ApplyGroupUpdate(ackUpdate);
             await _emitEvent(new GroupCallUpdatedEvent(ackUpdate)).ConfigureAwait(false);
         }
         return grp;

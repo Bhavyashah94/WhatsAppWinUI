@@ -80,6 +80,9 @@ public sealed class RichHistoryAndSearchStorageTests
         IReadOnlyList<ContactRecord> foundContacts = await backend.History.SearchContactsAsync("Alice");
         Assert.AreEqual(1, foundContacts.Count);
         Assert.AreEqual("Alice Johnson", foundContacts[0].Name);
+        ContactRecord? directContact = await backend.History.GetContactAsync("100000000000001@lid");
+        Assert.IsNotNull(directContact);
+        Assert.AreEqual("Alice Johnson", directContact.Name);
         Assert.AreEqual(2, await backend.History.GetMessageCountAsync());
         Assert.AreEqual(1, await backend.History.GetMessageCountAsync("100000000000001@lid"));
     }
@@ -133,7 +136,10 @@ public sealed class RichHistoryAndSearchStorageTests
         await backend.History.SetMessageStarredAsync("111@lid", "M-1", starred: true);
         await backend.History.ClearChatMessagesAsync("111@lid", preserveStarred: true);
         Assert.AreEqual(1, await backend.History.GetMessageCountAsync("111@lid"));
-        Assert.IsNotNull(await backend.History.GetMessageByIdAsync("M-1", "111@lid"));
+        MessageRecord? starredMsg = await backend.History.GetMessageByIdAsync("M-1", "111@lid");
+        Assert.IsNotNull(starredMsg);
+        Assert.IsTrue(starredMsg.IsStarred);
+        Assert.IsTrue((await backend.History.GetStarredMessagesAsync()).Single().IsStarred);
         Assert.IsNull(await backend.History.GetMessageByIdAsync("M-2", "111@lid"));
 
         await backend.History.SetFavoriteChatsAsync(["111@lid", "222@g.us"]);
@@ -152,5 +158,66 @@ public sealed class RichHistoryAndSearchStorageTests
         Assert.AreEqual(0, await backend.History.GetMessageCountAsync("111@lid"));
         Assert.IsFalse((await backend.History.GetChatsAsync()).Any(c => c.ChatJid == "111@lid"));
         Assert.AreEqual(0, (await backend.History.GetLabelChatJidsAsync("10")).Count);
+    }
+
+    [TestMethod]
+    public async Task LidPnMappedChat_ResolvesDraftLabelReadsAndUnreadGuard()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.InitializeAsync();
+
+        const string lidJid = "100000000000099@lid";
+        const string pnJid = "15550000099@s.whatsapp.net";
+
+        await backend.History.UpsertBatchAsync(new HistorySyncBatch(
+            Whatsapp.HistorySync.Types.HistorySyncType.InitialBootstrap,
+            ChunkOrder: 0,
+            Progress: 100,
+            LidMappings: [new LidPnMappingRecord(lidJid, pnJid)],
+            Pushnames: [],
+            InlineContacts: [],
+            Conversations:
+            [
+                new ConversationRecord(
+                    Id: lidJid,
+                    Name: "Mapped Contact",
+                    UnreadCount: 0,
+                    LastMsgTimestamp: 1000,
+                    Archived: false,
+                    Messages:
+                    [
+                        new MessageRecord("M1", lidJid, lidJid, FromMe: false, Timestamp: 1000, MessageType.Text, "Hello")
+                    ])
+            ]));
+
+        // Draft and label addressed by PN JID should attach to the canonical LID chat without splitting.
+        await backend.History.SaveDraftAsync(pnJid, "Draft via PN", 1700000000000);
+        await backend.History.UpsertLabelAsync(new LabelRecord("5", "VIP", Color: 1));
+        await backend.History.SetChatLabelAsync("5", pnJid, labeled: true);
+
+        IReadOnlyList<ChatSummary> chats = await backend.History.GetChatsAsync();
+        Assert.AreEqual(1, chats.Count);
+        Assert.AreEqual(lidJid, chats[0].ChatJid);
+        Assert.AreEqual("Draft via PN", chats[0].DraftText);
+        CollectionAssert.AreEqual(new[] { lidJid }, (await backend.History.GetLabelChatJidsAsync("5")).ToArray());
+
+        // Read queries addressed by PN JID should resolve the LID chat messages.
+        Assert.AreEqual(1, await backend.History.GetMessageCountAsync(pnJid));
+        Assert.AreEqual(1, (await backend.History.GetMessagesAsync(pnJid, null, 10)).Count);
+        Assert.IsNotNull(await backend.History.GetMessageByIdAsync("M1", pnJid));
+
+        // Incoming newer message increments unread; older self-sent message must not wipe unread.
+        await backend.History.SaveMessageAsync(
+            new MessageRecord("M2", pnJid, pnJid, FromMe: false, Timestamp: 2000, MessageType.Text, "Newer incoming"),
+            incrementUnread: true);
+        await backend.History.SaveMessageAsync(
+            new MessageRecord("M0", pnJid, null, FromMe: true, Timestamp: 1500, MessageType.Text, "Older self send"),
+            incrementUnread: true);
+
+        ChatSummary after = (await backend.History.GetChatsAsync()).Single();
+        Assert.AreEqual(1u, after.UnreadCount);
+
+        await backend.History.SetChatLabelAsync("5", pnJid, labeled: false);
+        Assert.AreEqual(0, (await backend.History.GetLabelChatJidsAsync("5")).Count);
     }
 }

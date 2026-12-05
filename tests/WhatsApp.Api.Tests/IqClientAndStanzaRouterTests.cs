@@ -249,6 +249,7 @@ public sealed class IqClientAndStanzaRouterTests
         Assert.AreEqual(403, ex1.ErrorCode);
         Assert.AreEqual("forbidden", ex1.ErrorText);
         Assert.AreEqual("cancel", ex1.ErrorType);
+        Assert.AreEqual(30, ex1.ErrorBackoff);
         Assert.AreEqual("30", ex1.ResponseStanza?.GetChild("error")?.GetAttr("backoff"));
         Assert.IsNotNull(ex1.ResponseStanza?.GetChild("error")?.GetChild("reason"));
 
@@ -265,6 +266,7 @@ public sealed class IqClientAndStanzaRouterTests
         var ex2 = await Assert.ThrowsExceptionAsync<IqException>(() => req2);
         Assert.IsNull(ex2.ErrorCode);
         Assert.IsNull(ex2.ErrorText);
+        Assert.IsNull(ex2.ErrorBackoff);
         Assert.AreEqual(0, pair.Iq.PendingCount);
     }
 
@@ -286,6 +288,18 @@ public sealed class IqClientAndStanzaRouterTests
             pair.Iq.SendIqAsync(PingIq.BuildPing("iq-cancel"), TimeSpan.FromSeconds(30), cts.Token));
         _ = await pair.ReadNextClientNodeAsync();
         Assert.AreEqual(0, pair.Iq.PendingCount);
+
+        // Pre-canceled token rejects before wire write
+        bool wroteToWire = false;
+        await using (var preCancelPair = new MockSessionPair(onClientWire: (_, _) => wroteToWire = true))
+        {
+            using var preCanceledCts = new CancellationTokenSource();
+            preCanceledCts.Cancel();
+            await Assert.ThrowsExceptionAsync<OperationCanceledException>(() =>
+                preCancelPair.Iq.SendIqAsync(PingIq.BuildPing("iq-precancel"), TimeSpan.FromSeconds(30), preCanceledCts.Token));
+            Assert.IsFalse(wroteToWire);
+            Assert.AreEqual(0, preCancelPair.Iq.PendingCount);
+        }
 
         // Disconnect cancels pending waiter cleanly
         Task<Node> hangingTask = pair.Iq.SendIqAsync(PingIq.BuildPing("iq-drop"), TimeSpan.FromSeconds(30));
@@ -342,5 +356,72 @@ public sealed class IqClientAndStanzaRouterTests
         CollectionAssert.AreEquivalent(
             new[] { "iq:set", "ib", "success", "failure", "stream:error", "ack", "receipt", "notification", "message" },
             routed.ToArray());
+    }
+
+    [TestMethod]
+    public async Task StanzaRouter_DispatchesErrorStatusXmlStreamEnd_AndDropsUnmatchedIqResponses()
+    {
+        await using var pair = new MockSessionPair(generation: 8);
+        var routed = new ConcurrentQueue<string>();
+        var doneTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void Record(string tag)
+        {
+            routed.Enqueue(tag);
+            if (routed.Count >= 4)
+            {
+                doneTcs.TrySetResult();
+            }
+        }
+
+        await using var router = new StanzaRouter(pair.ClientSocket, pair.Iq, new StanzaHandlers
+        {
+            OnIqRequest = (n, _) => { Record($"iq:{n.GetAttr("type")}"); return ValueTask.CompletedTask; },
+            OnError = (_, _) => { Record("error"); return ValueTask.CompletedTask; },
+            OnStatus = (_, _) => { Record("status"); return ValueTask.CompletedTask; },
+            OnXmlStreamEnd = (_, _) => { Record("xmlstreamend"); return ValueTask.CompletedTask; },
+            OnUnhandled = (n, _) => { Record($"unhandled:{n.Tag}"); return ValueTask.CompletedTask; }
+        });
+
+        // Unmatched IQ responses (result/error with id) must not reach OnIqRequest or OnUnhandled
+        pair.InjectServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = "unmatched-res", ["type"] = "result" }));
+        pair.InjectServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = "unmatched-err", ["type"] = "error" }));
+
+        pair.InjectServerNode(new Node("error", new Dictionary<string, NodeValue> { ["code"] = "479" }));
+        pair.InjectServerNode(new Node("status"));
+        pair.InjectServerNode(new Node("xmlstreamend"));
+        pair.InjectServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = "srv-2", ["type"] = "get" }));
+
+        await doneTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        CollectionAssert.AreEquivalent(
+            new[] { "error", "status", "xmlstreamend", "iq:get" },
+            routed.ToArray());
+    }
+
+    [TestMethod]
+    public async Task StanzaRouter_XmlStreamEndWithoutHandler_DoesNotInvokeOnUnhandled()
+    {
+        await using var pair = new MockSessionPair(generation: 9);
+        var unhandled = new ConcurrentQueue<string>();
+        var doneTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var router = new StanzaRouter(pair.ClientSocket, pair.Iq, new StanzaHandlers
+        {
+            OnUnhandled = (n, _) =>
+            {
+                unhandled.Enqueue(n.Tag);
+                if (n.Tag == "custom_unknown")
+                {
+                    doneTcs.TrySetResult();
+                }
+                return ValueTask.CompletedTask;
+            }
+        });
+
+        pair.InjectServerNode(new Node("xmlstreamend"));
+        pair.InjectServerNode(new Node("custom_unknown"));
+
+        await doneTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        CollectionAssert.AreEqual(new[] { "custom_unknown" }, unhandled.ToArray());
     }
 }

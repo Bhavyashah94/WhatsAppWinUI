@@ -375,4 +375,195 @@ public sealed class BusinessBlockingAndLabelsOrchestrationTests
         Assert.AreEqual(900L, order.PriceDetails?.Total?.Amount1000);
         Assert.AreEqual("Large", order.Products[0].VariantProperties[0].Value);
     }
+
+    [TestMethod]
+    public async Task BusinessClient_GetCollections_ReturnsEmptyOn2498052_And_InvalidatesOwnerTokenOn400()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        DeviceCredentials creds = await backend.Device.LoadOrCreateAsync();
+        creds.Pn = Jid.PnDevice("15550000001", 1);
+        creds.Lid = Jid.LidDevice("100000000000001", 1);
+        await backend.Device.SaveAsync(creds);
+
+        Jid peerBiz = Jid.Parse("15550008888@s.whatsapp.net");
+        var lidPn = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        var http = new MockBusinessHttpClient();
+
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var mex = new MexClient(wire.Iq);
+        var usync = new UsyncClient(wire.Iq, backend, lidPn);
+        var biz = new BusinessClient(wire.Iq, mex, usync, creds, http);
+        var notifications = new NotificationRouter(backend, lidPn, creds, wire.Socket, wire.Iq, null, e => events.Writer.WriteAsync(e), businessClient: biz);
+
+        // 1) Visitor HTTP GraphQL 2498052 -> empty BusinessCollections
+        http.OnPost = (url, body) =>
+        {
+            if (url.Host == "graph.whatsapp.com")
+            {
+                return (200, """{"errors":[{"message":"No collections","code":2498052}]}""");
+            }
+            if (body.Contains("token-to-invalidate-400"))
+            {
+                return (200, """{"errors":[{"message":"Generic auth failure","code":400}]}""");
+            }
+            return (200, """{"data":{"xfb_whatsapp_catalog":{"product_catalog":{"products":[],"paging":{}}}}}""");
+        };
+
+        BusinessCollections visitorEmpty = await biz.GetCollectionsAsync(peerBiz, visitorToken: "WA|visitor-tok|123");
+        Assert.AreEqual(0, visitorEmpty.Collections.Count);
+        Assert.IsNull(visitorEmpty.AfterCursor);
+
+        // 2) Visitor MEX GraphQL 2498052 -> empty BusinessCollections
+        Task<BusinessCollections> mexCollTask = biz.GetCollectionsAsync(peerBiz);
+        Node mexReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mexReq.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("result", """{"errors":[{"message":"No collections","extensions":{"error_code":2498052,"is_summary":true}}]}""")
+        }));
+        BusinessCollections mexEmpty = await mexCollTask;
+        Assert.AreEqual(0, mexEmpty.Collections.Count);
+
+        // 3) Owner token 400 invalidates cached token and triggers re-fetch on next call
+        Task<BusinessCatalog> firstOwnerTask = biz.GetCatalogAsync(creds.Pn.Value.ToNonAd());
+        Node nonceReq1 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = nonceReq1.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("result", new Dictionary<string, NodeValue> { ["status"] = "Success" })
+        }));
+        await notifications.HandleAsync(new Node("notification", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "biz-nonce-400-1",
+            ["from"] = StanzaBuilder.ServerPn,
+            ["type"] = "business"
+        }, new[] { new Node("wa_ad_account_nonce", "nonce-1") }), sendAck: false);
+        Node exchReq1 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = exchReq1.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("access_token", "token-to-invalidate-400")
+        }));
+
+        BusinessCatalogException ex400 = await Assert.ThrowsExceptionAsync<BusinessCatalogException>(() => firstOwnerTask);
+        Assert.AreEqual(400, ex400.ErrorCode);
+
+        // Next owner call must re-request nonce because 400 invalidated the cached token
+        Task<BusinessCatalog> secondOwnerTask = biz.GetCatalogAsync(creds.Pn.Value.ToNonAd());
+        Node nonceReq2 = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("118", nonceReq2.GetAttr("smax_id"));
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = nonceReq2.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("result", new Dictionary<string, NodeValue> { ["status"] = "Success" })
+        }));
+        await notifications.HandleAsync(new Node("notification", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "biz-nonce-400-2",
+            ["from"] = StanzaBuilder.ServerPn,
+            ["type"] = "business"
+        }, new[] { new Node("wa_ad_account_nonce", "nonce-2") }), sendAck: false);
+        Node exchReq2 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = exchReq2.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("access_token", "fresh-token-ok")
+        }));
+
+        BusinessCatalog okCat = await secondOwnerTask;
+        Assert.AreEqual(0, okCat.Products.Count);
+    }
+
+    [TestMethod]
+    public async Task LabelsClient_ValidationSublistAndOptionalFields_WorkCorrectly()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        byte[] keyId = [1, 2, 3, 4, 5, 6];
+        byte[] masterKey = Enumerable.Repeat((byte)0x51, 32).ToArray();
+        ExpandedAppStateKeys keys = AppStateKeys.Expand(masterKey);
+        await backend.AppSync.SaveSyncKeyAsync(keyId, masterKey);
+
+        var http = new MockBusinessHttpClient();
+        var sentMutations = new List<(string Collection, SyncdMutation.Types.SyncdOperation Op, string[] Index, SyncActionValue? Value)>();
+        var colVersions = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        Jid chatJid = Jid.Parse("15550004444@s.whatsapp.net");
+        Jid participantJid = Jid.Parse("15550009999@s.whatsapp.net");
+
+        await using var syncd = new SyncdCoordinator(
+            backend,
+            http,
+            sendIqAsync: (iq, _ct) =>
+            {
+                Node? col = iq.GetChild("sync")?.GetChild("collection");
+                string name = col?.GetAttr("name") ?? AppStateCollections.Regular;
+                if (col?.GetChild("patch") is { } patchNode && patchNode.Content is NodeContent.BytesContent bc)
+                {
+                    SyncdPatch p = SyncdPatch.Parser.ParseFrom(bc.Bytes);
+                    foreach (SyncdMutation m in p.Mutations)
+                    {
+                        (DecodedAppStateMutation decoded, _) = AppStateMutationCodec.DecodeRecord(
+                            m.Operation, m.Record, keys, keyId, validateMacs: true);
+                        sentMutations.Add((name, decoded.Operation, decoded.Index.ToArray(), decoded.ActionValue));
+                    }
+
+                    ulong nextVer = colVersions.GetValueOrDefault(name) + 1;
+                    colVersions[name] = nextVer;
+                    return ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = iq.GetAttr("id") ?? "1", ["type"] = "result" }, new[]
+                    {
+                        new Node("sync", new[]
+                        {
+                            new Node("collection", new Dictionary<string, NodeValue> { ["name"] = name, ["version"] = nextVer.ToString(), ["type"] = "result" })
+                        })
+                    }));
+                }
+
+                return ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = iq.GetAttr("id") ?? "1", ["type"] = "result" }, new[]
+                {
+                    new Node("sync", new[]
+                    {
+                        new Node("collection", new Dictionary<string, NodeValue> { ["name"] = name, ["version"] = colVersions.GetValueOrDefault(name).ToString() })
+                    })
+                }));
+            },
+            emitEventAsync: _ => ValueTask.CompletedTask);
+
+        var now = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1710005100));
+        var labels = new LabelsClient(syncd, now);
+
+        await Assert.ThrowsExceptionAsync<ArgumentException>(() => labels.ReorderLabelsAsync([]));
+
+        await labels.CreateOrUpdateLabelAsync(
+            "9",
+            "Leads",
+            4,
+            predefinedId: 12,
+            orderIndex: 2,
+            isActive: true,
+            type: SyncActionValue.Types.LabelEditAction.Types.ListType.Custom,
+            isImmutable: false);
+        await labels.AddMessageLabelAsync("9", chatJid, "MSG-100", fromMe: true, participant: participantJid);
+        await labels.SetLabelSublistAsync(11, chatJid, 42);
+        await labels.RemoveLabelSublistAsync(11, chatJid);
+
+        Assert.AreEqual(4, sentMutations.Count);
+
+        var editMut = sentMutations[0];
+        Assert.AreEqual(12, editMut.Value!.LabelEditAction.PredefinedId);
+        Assert.AreEqual(2, editMut.Value!.LabelEditAction.OrderIndex);
+        Assert.IsTrue(editMut.Value!.LabelEditAction.IsActive);
+        Assert.AreEqual(SyncActionValue.Types.LabelEditAction.Types.ListType.Custom, editMut.Value!.LabelEditAction.Type);
+        Assert.IsFalse(editMut.Value!.LabelEditAction.IsImmutable);
+
+        var msgMut = sentMutations[1];
+        CollectionAssert.AreEqual(
+            new[] { "label_message", "9", chatJid.ToNonAdString(), "MSG-100", "1", participantJid.ToNonAdString() },
+            msgMut.Index);
+        Assert.IsTrue(msgMut.Value!.LabelAssociationAction.Labeled);
+
+        var subSet = sentMutations[2];
+        Assert.AreEqual(SyncdMutation.Types.SyncdOperation.Set, subSet.Op);
+        CollectionAssert.AreEqual(new[] { "label_sublist", "11", chatJid.ToNonAdString() }, subSet.Index);
+        Assert.AreEqual(42, subSet.Value!.LabelSublistAction.SubListId);
+
+        var subRem = sentMutations[3];
+        Assert.AreEqual(SyncdMutation.Types.SyncdOperation.Remove, subRem.Op);
+        CollectionAssert.AreEqual(new[] { "label_sublist", "11", chatJid.ToNonAdString() }, subRem.Index);
+    }
 }

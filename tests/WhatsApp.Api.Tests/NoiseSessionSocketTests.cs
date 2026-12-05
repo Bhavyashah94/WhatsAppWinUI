@@ -158,6 +158,39 @@ public sealed class NoiseSessionSocketTests
     }
 
     [TestMethod]
+    public async Task NoiseSessionSocket_FailedTransportWrite_CompletesOutboundChannelSoQueuedWritersDoNotHang()
+    {
+        byte[] key = Enumerable.Repeat((byte)0x44, 32).ToArray();
+        await using var transport = new ScriptedSessionTransport { FailNextSend = true };
+        await using var socket = new NoiseSessionSocket(
+            generation: 8,
+            transport,
+            new NoiseKeys(new NoiseCipher(key), new NoiseCipher(key)));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        const int writerCount = 48; // Exceeds OutboundQueueCapacity (32)
+        Task[] sends = Enumerable.Range(0, writerCount)
+            .Select(i => socket.SendNodeAsync(PingIq.BuildPing($"ping-fail-{i}"), cts.Token))
+            .ToArray();
+
+        foreach (Task send in sends)
+        {
+            try
+            {
+                await send;
+                Assert.Fail("Expected send to fail when transport write fails.");
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
+            {
+                // Expected: either IOException from the failed batch/drain or InvalidOperationException from closed/poisoned channel.
+            }
+        }
+
+        Assert.IsTrue(socket.IsWritePoisoned);
+        Assert.IsFalse(socket.IsConnected);
+    }
+
+    [TestMethod]
     public async Task WhatsAppApiClient_ConnectionGeneration_IgnoresStaleGenerationDisconnect()
     {
         var root = Curve25519.GenerateKeyPair();

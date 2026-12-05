@@ -21,6 +21,10 @@ public sealed record GeneratedSignedPreKey(
 /// </summary>
 public static class PreKeyManager
 {
+    /// <summary>
+    /// Non-inclusive 24-bit upper bound (<c>0xFFFFFF</c>) matching <c>WASignalKeys.PRE_KEY_NON_INCLUSIVE_UPPER_BORDER</c>.
+    /// </summary>
+    public const uint PreKeyNonInclusiveUpperBorder = 16_777_215;
     public const int DefaultUploadCountTarget = 812;
     public const int DefaultLowPreKeyThreshold = 5;
 
@@ -29,15 +33,18 @@ public static class PreKeyManager
 
     public static IReadOnlyList<GeneratedPreKey> GeneratePreKeys(uint startId, int count = 50)
     {
+        ArgumentOutOfRangeException.ThrowIfZero(startId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
 
+        uint n = startId >= PreKeyNonInclusiveUpperBorder ? 0u : startId - 1u;
         var batch = new List<GeneratedPreKey>(count);
         for (int i = 0; i < count; i++)
         {
-            uint id = checked(startId + (uint)i);
+            uint id = n + 1u >= PreKeyNonInclusiveUpperBorder ? 1u : n + 1u;
             KeyPair kp = Curve25519.GenerateKeyPair();
             byte[] recordBytes = EncodePreKeyRecord(id, kp);
             batch.Add(new GeneratedPreKey(id, kp, recordBytes));
+            n = id;
         }
         return batch;
     }
@@ -47,6 +54,11 @@ public static class PreKeyManager
         KeyPair identityKey,
         ulong? timestampSeconds = null)
     {
+        if (id == 0 || id >= PreKeyNonInclusiveUpperBorder)
+        {
+            throw new ArgumentOutOfRangeException(nameof(id), id, $"Signed pre-key ID must be in [1, {PreKeyNonInclusiveUpperBorder}).");
+        }
+
         KeyPair kp = Curve25519.GenerateKeyPair();
         byte[] signature = XEdDSA.Sign(identityKey.PrivateKey, PreKeySignalMessage.TagKey(kp.PublicKey));
         ulong ts = timestampSeconds ?? (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -62,10 +74,15 @@ public static class PreKeyManager
 
     public static byte[] EncodePreKeyRecord(uint id, KeyPair keyPair)
     {
+        if (id == 0 || id >= PreKeyNonInclusiveUpperBorder)
+        {
+            throw new ArgumentOutOfRangeException(nameof(id), id, $"Pre-key ID must be in [1, {PreKeyNonInclusiveUpperBorder}).");
+        }
+
         var proto = new PreKeyRecordStructure
         {
             Id = id,
-            PublicKey = ByteString.CopyFrom(keyPair.PublicKey),
+            PublicKey = ByteString.CopyFrom(PreKeySignalMessage.TagKey(keyPair.PublicKey)),
             PrivateKey = ByteString.CopyFrom(keyPair.PrivateKey)
         };
         return proto.ToByteArray();
@@ -74,13 +91,23 @@ public static class PreKeyManager
     public static (uint Id, KeyPair KeyPair) DecodePreKeyRecord(ReadOnlySpan<byte> recordBytes)
     {
         var proto = PreKeyRecordStructure.Parser.ParseFrom(recordBytes);
-        if (!proto.HasPublicKey || !proto.HasPrivateKey)
+        if (!proto.HasId || !proto.HasPublicKey || !proto.HasPrivateKey)
         {
-            throw new InvalidDataException("PreKeyRecordStructure is missing public or private key.");
+            throw new InvalidDataException("PreKeyRecordStructure is missing required fields.");
+        }
+
+        if (proto.Id == 0 || proto.Id >= PreKeyNonInclusiveUpperBorder)
+        {
+            throw new InvalidDataException($"PreKeyRecordStructure id {proto.Id} is out of range [1, {PreKeyNonInclusiveUpperBorder}).");
         }
 
         byte[] pub = PreKeySignalMessage.StripKeyPrefix(proto.PublicKey.ToByteArray());
         byte[] priv = proto.PrivateKey.ToByteArray();
+        if (pub.Length != 32 || priv.Length != 32)
+        {
+            throw new InvalidDataException("PreKeyRecordStructure has invalid key length.");
+        }
+
         return (proto.Id, new KeyPair(priv, pub));
     }
 
@@ -90,7 +117,8 @@ public static class PreKeyManager
         {
             var proto = PreKeyRecordStructure.Parser.ParseFrom(recordBytes);
             if (!proto.HasPublicKey) return null;
-            return PreKeySignalMessage.StripKeyPrefix(proto.PublicKey.ToByteArray());
+            byte[] pub = PreKeySignalMessage.StripKeyPrefix(proto.PublicKey.ToByteArray());
+            return pub.Length == 32 ? pub : null;
         }
         catch
         {
@@ -104,6 +132,11 @@ public static class PreKeyManager
         ReadOnlySpan<byte> signature,
         ulong timestampSeconds)
     {
+        if (id >= PreKeyNonInclusiveUpperBorder)
+        {
+            throw new ArgumentOutOfRangeException(nameof(id), id, $"Signed pre-key ID must be in [0, {PreKeyNonInclusiveUpperBorder}).");
+        }
+
         if (signature.Length != 64)
         {
             throw new ArgumentException("Signed pre-key signature must be 64 bytes.", nameof(signature));
@@ -112,7 +145,7 @@ public static class PreKeyManager
         var proto = new SignedPreKeyRecordStructure
         {
             Id = id,
-            PublicKey = ByteString.CopyFrom(keyPair.PublicKey),
+            PublicKey = ByteString.CopyFrom(PreKeySignalMessage.TagKey(keyPair.PublicKey)),
             PrivateKey = ByteString.CopyFrom(keyPair.PrivateKey),
             Signature = ByteString.CopyFrom(signature),
             Timestamp = timestampSeconds
@@ -124,14 +157,25 @@ public static class PreKeyManager
         ReadOnlySpan<byte> recordBytes)
     {
         var proto = SignedPreKeyRecordStructure.Parser.ParseFrom(recordBytes);
-        if (!proto.HasPublicKey || !proto.HasPrivateKey || !proto.HasSignature)
+        if (!proto.HasId || !proto.HasPublicKey || !proto.HasPrivateKey || !proto.HasSignature)
         {
             throw new InvalidDataException("SignedPreKeyRecordStructure is missing required fields.");
         }
 
+        if (proto.Id >= PreKeyNonInclusiveUpperBorder)
+        {
+            throw new InvalidDataException($"SignedPreKeyRecordStructure id {proto.Id} is out of range [0, {PreKeyNonInclusiveUpperBorder}).");
+        }
+
         byte[] pub = PreKeySignalMessage.StripKeyPrefix(proto.PublicKey.ToByteArray());
         byte[] priv = proto.PrivateKey.ToByteArray();
-        return (proto.Id, new KeyPair(priv, pub), proto.Signature.ToByteArray(), proto.Timestamp);
+        byte[] sig = proto.Signature.ToByteArray();
+        if (pub.Length != 32 || priv.Length != 32 || sig.Length != 64)
+        {
+            throw new InvalidDataException("SignedPreKeyRecordStructure has invalid key or signature length.");
+        }
+
+        return (proto.Id, new KeyPair(priv, pub), sig, proto.Timestamp);
     }
 
     /// <summary>

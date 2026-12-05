@@ -89,7 +89,7 @@ public static class AppStateSchemas
         new("setting_unarchiveChats", AppStateCollections.RegularLow, 4, 0);
 
     public static readonly AppStateActionSpec ChannelsPersonalisedRecommendation =
-        new("setting_channels_personalised_recommendation", AppStateCollections.Regular, 1, 0);
+        new("setting_channels_personalised_recommendation_optout", AppStateCollections.Regular, 1, 0);
 
     public static readonly AppStateActionSpec FavoriteSticker =
         new("favoriteSticker", AppStateCollections.RegularLow, 7, 1);

@@ -232,10 +232,79 @@ public sealed class MediaReuploadBroadcastAndSyncdCoexOrchestrationTests
             bcOut = await aliceWire.ReadClientNodeAsync();
         }
         while (bcOut.Tag is "receipt" or "ack");
-        await bcSendTask;
+        SendMessageResult bcResult = await bcSendTask;
         Assert.AreEqual("1700000999@broadcast", bcOut.GetAttr("to"));
         Assert.AreEqual("lid", bcOut.GetAttr("addressing_mode"));
+        Assert.IsFalse(string.IsNullOrEmpty(bcOut.GetAttr("phash")));
+        Assert.AreEqual(bcOut.GetAttr("phash"), bcResult.Phash);
         Assert.IsNull(bcOut.GetChild("meta"));
+        // Self should not be emitted as a bare <to> participant
+        Node[] bcToNodes = bcOut.GetChild("participants")!.GetChildren("to").ToArray();
+        Assert.IsFalse(bcToNodes.Any(n => string.Equals(n.GetAttr("jid"), aliceLid.ToString(), StringComparison.OrdinalIgnoreCase)));
+    }
+
+    [TestMethod]
+    public async Task BroadcastClient_ExcludesHosted_SetsPeerRecipientPn_And_RotatesSenderKeyOnRecipientRemoval()
+    {
+        await using var aliceDb = new SqliteBackend(":memory:");
+        await using var bobDb = new SqliteBackend(":memory:");
+        await using var carolDb = new SqliteBackend(":memory:");
+        DeviceCredentials aliceCreds = await SetupNodeAsync(aliceDb, "15550000001", "100000000000001");
+        DeviceCredentials bobCreds = await SetupNodeAsync(bobDb, "15550000002", "100000000000002");
+        DeviceCredentials carolCreds = await SetupNodeAsync(carolDb, "15550000003", "100000000000003");
+
+        Jid aliceLid = aliceCreds.Lid!.Value.ToNonAd();
+        Jid bobLid = bobCreds.Lid!.Value.ToNonAd();
+        Jid carolLid = carolCreds.Lid!.Value.ToNonAd();
+        Jid bobPn = bobCreds.Pn!.Value.ToNonAd();
+        Jid listJid = Jid.Parse("1700000777@broadcast");
+
+        foreach ((Jid peerLid, DeviceCredentials peerCreds, SqliteBackend peerDb) in new[] { (bobLid, bobCreds, bobDb), (carolLid, carolCreds, carolDb) })
+        {
+            byte[] otpk = PreKeyManager.DecodePreKeyRecord((await peerDb.Signal.GetPreKeyAsync(1))!).KeyPair.PublicKey;
+            var bundle = new PreKeyBundle(peerCreds.RegistrationId, 0, peerCreds.SignedPreKeyId, peerCreds.SignedPreKey.PublicKey,
+                peerCreds.SignedPreKeySignature, peerCreds.IdentityKey.PublicKey, 1, otpk);
+            await aliceDb.Signal.SaveIdentityAsync(peerLid.ToProtocolAddress(), peerCreds.IdentityKey.PublicKey);
+            await aliceDb.Signal.SaveSessionAsync(peerLid.ToProtocolAddress(), SignalCipher.InitiateSession(bundle, aliceCreds.IdentityKey, aliceCreds.RegistrationId));
+        }
+
+        await aliceDb.Protocol.SaveDeviceListAsync(aliceLid.ToString(), [0u]);
+        // Include hosted device 99 for Bob; it must be excluded from fanout
+        await aliceDb.Protocol.SaveDeviceListAsync(bobLid.ToString(), [0u, 99u]);
+        await aliceDb.Protocol.SaveDeviceListAsync(carolLid.ToString(), [0u]);
+
+        var cache = new LidPnCache();
+        cache.Learn(bobPn.ToString(), bobLid.ToString());
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        var preKeys = new PreKeyFetchClient(wire.Iq, aliceDb, cache, aliceCreds);
+        var retry = new RetryCoordinator(wire.Socket, aliceDb, preKeys, cache, aliceCreds, e => events.Writer.WriteAsync(e));
+        var usync = new UsyncClient(wire.Iq, aliceDb, cache);
+        var sender = new MessageSender(wire.Socket, usync, preKeys, aliceDb, cache, aliceCreds, retry);
+        var broadcasts = new BroadcastClient(wire.Iq, wire.Socket, usync, preKeys, sender, aliceDb, cache, aliceCreds, retry);
+
+        // 1) Initial send to Bob (with hosted 99 excluded) & Carol -> SKDM to both, peer_recipient_pn on Bob
+        Task<SendMessageResult> send1Task = broadcasts.SendBroadcastTextAsync(listJid, "First", [bobLid, carolLid], messageId: "BC-ROT-1");
+        Node out1 = await wire.ReadClientNodeAsync();
+        SendMessageResult res1 = await send1Task;
+        Assert.AreEqual(3, res1.TargetDeviceCount); // alice:0 + bob:0 + carol:0 (bob:99 excluded)
+        Assert.IsFalse(string.IsNullOrEmpty(res1.Phash));
+        Node[] to1 = out1.GetChild("participants")!.GetChildren("to").ToArray();
+        Assert.AreEqual(2, to1.Length);
+        Node bobTo1 = to1.Single(n => n.GetAttr("jid") == bobLid.ToString());
+        Assert.AreEqual(bobPn.ToString(), bobTo1.GetAttr("peer_recipient_pn"));
+        Assert.IsNotNull(bobTo1.GetChild("enc"));
+
+        // 2) Second send with Carol removed -> security rotation triggers fresh SKDM to Bob
+        Task<SendMessageResult> send2Task = broadcasts.SendBroadcastTextAsync(listJid, "Second", [bobLid], messageId: "BC-ROT-2");
+        Node out2 = await wire.ReadClientNodeAsync();
+        SendMessageResult res2 = await send2Task;
+        Assert.AreEqual(2, res2.TargetDeviceCount); // alice:0 + bob:0
+        Node[] to2 = out2.GetChild("participants")!.GetChildren("to").ToArray();
+        Assert.AreEqual(1, to2.Length);
+        Assert.AreEqual(bobLid.ToString(), to2[0].GetAttr("jid"));
+        Assert.AreEqual(bobPn.ToString(), to2[0].GetAttr("peer_recipient_pn"));
+        Assert.IsNotNull(to2[0].GetChild("enc")); // Fresh SKDM sent after rotation
     }
 
     [TestMethod]
@@ -299,5 +368,156 @@ public sealed class MediaReuploadBroadcastAndSyncdCoexOrchestrationTests
         Assert.AreEqual(0, syncd.PendingOrphanCount);
         Assert.IsNotNull(await backend.AppSync.GetSyncKeyAsync(keyId));
         Assert.IsTrue(events.OfType<LinkPreviewsDisabledUpdatedEvent>().Any(e => e.PreviewsDisabled));
+    }
+
+    [TestMethod]
+    public async Task CommentClient_WithPnParticipantsAndDualCredentials_UsesConsistentLidAddressingAndValidatesParentParticipant()
+    {
+        await using var aliceDb = new SqliteBackend(":memory:");
+        await using var bobDb = new SqliteBackend(":memory:");
+        DeviceCredentials aliceCreds = await SetupNodeAsync(aliceDb, "15550000011", "100000000000011");
+        DeviceCredentials bobCreds = await SetupNodeAsync(bobDb, "15550000012", "100000000000012");
+
+        Jid alicePn = aliceCreds.Pn!.Value.ToNonAd();
+        Jid bobPn = bobCreds.Pn!.Value.ToNonAd();
+        Jid bobLid = bobCreds.Lid!.Value.ToNonAd();
+        Jid groupJid = Jid.Parse("120363000000009999@g.us");
+
+        byte[] aliceOtpk = PreKeyManager.DecodePreKeyRecord((await aliceDb.Signal.GetPreKeyAsync(1))!).KeyPair.PublicKey;
+        var aliceBundle = new PreKeyBundle(aliceCreds.RegistrationId, 0, aliceCreds.SignedPreKeyId, aliceCreds.SignedPreKey.PublicKey,
+            aliceCreds.SignedPreKeySignature, aliceCreds.IdentityKey.PublicKey, 1, aliceOtpk);
+        await bobDb.Signal.SaveIdentityAsync(alicePn.ToProtocolAddress(), aliceCreds.IdentityKey.PublicKey);
+        await bobDb.Signal.SaveSessionAsync(alicePn.ToProtocolAddress(), SignalCipher.InitiateSession(aliceBundle, bobCreds.IdentityKey, bobCreds.RegistrationId));
+
+        await aliceDb.Protocol.SaveDeviceListAsync(alicePn.ToString(), [0u]);
+        await aliceDb.Protocol.SaveDeviceListAsync(bobPn.ToString(), [0u]);
+        await aliceDb.Protocol.SaveDeviceListAsync(bobLid.ToString(), [0u]);
+        await bobDb.Protocol.SaveDeviceListAsync(alicePn.ToString(), [0u]);
+        await bobDb.Protocol.SaveDeviceListAsync(bobPn.ToString(), [0u]);
+        await bobDb.Protocol.SaveDeviceListAsync(bobLid.ToString(), [0u]);
+
+        var aliceEvents = Channel.CreateUnbounded<WhatsAppEvent>();
+        var aliceCache = new LidPnCache();
+        var bobCache = new LidPnCache();
+
+        await using var aliceWire = new LocalWirePair();
+        await using var bobWire = new LocalWirePair();
+
+        var alicePreKeys = new PreKeyFetchClient(aliceWire.Iq, aliceDb, aliceCache, aliceCreds);
+        var bobPreKeys = new PreKeyFetchClient(bobWire.Iq, bobDb, bobCache, bobCreds);
+        var aliceRetry = new RetryCoordinator(aliceWire.Socket, aliceDb, alicePreKeys, aliceCache, aliceCreds, e => aliceEvents.Writer.WriteAsync(e));
+        var bobRetry = new RetryCoordinator(bobWire.Socket, bobDb, bobPreKeys, bobCache, bobCreds, _ => ValueTask.CompletedTask);
+        var bobUsync = new UsyncClient(bobWire.Iq, bobDb, bobCache);
+        var bobSender = new MessageSender(bobWire.Socket, bobUsync, bobPreKeys, bobDb, bobCache, bobCreds, bobRetry);
+        var aliceReceiver = new MessageReceiver(aliceWire.Socket, aliceDb, aliceCache, aliceCreds, aliceRetry, e => aliceEvents.Writer.WriteAsync(e));
+
+        await using var aliceRouter = new StanzaRouter(aliceWire.Socket, aliceWire.Iq, new StanzaHandlers
+        {
+            OnMessage = (n, t) => new ValueTask(aliceReceiver.HandleMessageStanzaAsync(n, t))
+        });
+        await using var bobRouter = new StanzaRouter(bobWire.Socket, bobWire.Iq, new StanzaHandlers());
+
+        byte[] parentSecret = Enumerable.Range(30, 32).Select(static i => (byte)i).ToArray();
+        await bobDb.MsgSecrets.PutMsgSecretsAsync([("POST-PN-1", parentSecret, 1700000000L)]);
+        await aliceDb.MsgSecrets.PutMsgSecretsAsync([("POST-PN-1", parentSecret, 1700000000L)]);
+
+        var comments = new CommentClient(bobSender, bobDb, bobCreds);
+
+        // Missing Participant on non-FromMe parentKey must throw ArgumentException instead of silently encrypting with commenter JID.
+        await Assert.ThrowsExceptionAsync<ArgumentException>(() =>
+            comments.SendTextCommentAsync(
+                groupJid,
+                new MessageKey { RemoteJid = groupJid.ToString(), Id = "POST-PN-1", FromMe = false },
+                "Missing participant",
+                [alicePn, bobPn]));
+
+        // Sending with PN groupParticipants while bobCreds has LID must still use LID addressing so stanza sender matches EncComment AAD.
+        var parentKey = new MessageKey { Id = "POST-PN-1", Participant = alicePn.ToString(), FromMe = false };
+        Task<SendMessageResult> cmtSend = comments.SendTextCommentAsync(groupJid, parentKey, "PN group comment", [alicePn]);
+        Node cmtWire = await bobWire.ReadClientNodeAsync();
+        SendMessageResult cmtResult = await cmtSend;
+        Assert.AreEqual("lid", cmtWire.GetAttr("addressing_mode"));
+
+        Node cmtSkdm = cmtWire.GetChild("participants")!.GetChildren("to").Single(n => n.GetAttr("jid") == alicePn.ToString()).GetChild("enc")!;
+        aliceWire.SendServerNode(new Node("message", new Dictionary<string, NodeValue>
+        {
+            ["id"] = cmtResult.MessageId,
+            ["from"] = groupJid,
+            ["participant"] = bobLid,
+            ["type"] = "text",
+            ["t"] = "1700000250"
+        }, new[] { cmtSkdm, cmtWire.GetChild("enc")! }));
+
+        CommentReceivedEvent? cmtEv = null;
+        using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            while (cmtEv is null)
+            {
+                if (await aliceEvents.Reader.ReadAsync(cts.Token) is CommentReceivedEvent ce) cmtEv = ce;
+            }
+        }
+        Assert.AreEqual("PN group comment", cmtEv.Record.Text);
+        Assert.AreEqual("POST-PN-1", cmtEv.ParentMessageId);
+        Assert.AreEqual(bobLid.ToString(), cmtEv.Record.SenderJid);
+    }
+
+    [TestMethod]
+    public async Task MediaReuploadCoordinator_RejectsNewsletter_DoesNotPoisonInFlightOnNotLoggedIn_And_WrapsDecryptionFailure()
+    {
+        await using var db = new SqliteBackend(":memory:");
+        DeviceCredentials creds = await db.Device.LoadOrCreateAsync();
+        creds.Pn = Jid.PnDevice("15550000010", 0);
+        creds.Lid = null;
+        await db.Device.SaveAsync(creds);
+
+        var cache = new LidPnCache();
+        await using var wire = new LocalWirePair();
+        var reupload = new MediaReuploadCoordinator(wire.Socket, db, cache, creds);
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers
+        {
+            OnNotification = (n, _) => new ValueTask(reupload.NotifyMediaRetryAsync(n).ContinueWith(_ => { })),
+            OnAck = (n, _) => { reupload.NotifyReceiptAck(n); return ValueTask.CompletedTask; }
+        });
+
+        byte[] mediaKey = Enumerable.Range(10, 32).Select(static i => (byte)i).ToArray();
+        Jid chatJid = Jid.Parse("100000000000011@lid");
+
+        // 1) Newsletter JID is rejected immediately
+        MediaReuploadException nlEx = await Assert.ThrowsExceptionAsync<MediaReuploadException>(() =>
+            reupload.RequestAsync(new MediaReuploadRequest("NL-1", Jid.Parse("120363000000000001@newsletter"), FromMe: false, mediaKey)));
+        Assert.AreEqual(MediaReuploadErrorKind.Rejected, nlEx.Kind);
+
+        // 2) NotLoggedIn (null Lid) must not poison _inFlight for subsequent calls after login
+        MediaReuploadException notLoggedEx = await Assert.ThrowsExceptionAsync<MediaReuploadException>(() =>
+            reupload.RequestAsync(new MediaReuploadRequest("RETRY-1", chatJid, FromMe: false, mediaKey)));
+        Assert.AreEqual(MediaReuploadErrorKind.NotLoggedIn, notLoggedEx.Kind);
+
+        creds.Lid = Jid.LidDevice("100000000000010", 0);
+
+        // 3) Corrupted ciphertext must surface MediaReuploadException(DecryptionFailed) instead of raw CryptographicException
+        Task<MediaRetryDecryptedResult> req = reupload.RequestAsync(new MediaReuploadRequest("RETRY-1", chatJid, FromMe: false, mediaKey));
+        Node receiptOut = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("RETRY-1", receiptOut.GetAttr("id"));
+
+        wire.SendServerNode(new Node("ack", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "RETRY-1",
+            ["class"] = "receipt",
+            ["type"] = "server-error",
+            ["from"] = creds.Lid.Value.ToNonAd()
+        }));
+        wire.SendServerNode(new Node("notification", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "RETRY-1",
+            ["from"] = StanzaBuilder.ServerPn,
+            ["type"] = "mediaretry",
+            ["t"] = "1700000100"
+        }, new[]
+        {
+            new Node("encrypt", new Node[] { new("enc_p", new byte[32]), new("enc_iv", new byte[12]) })
+        }));
+
+        MediaReuploadException decEx = await Assert.ThrowsExceptionAsync<MediaReuploadException>(() => req);
+        Assert.AreEqual(MediaReuploadErrorKind.DecryptionFailed, decEx.Kind);
     }
 }

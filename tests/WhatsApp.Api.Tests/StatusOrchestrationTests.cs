@@ -228,6 +228,7 @@ public sealed class StatusOrchestrationTests
         Node revokeStanza = await wire.ReadClientNodeAsync();
         await revokeTask;
         Assert.AreEqual("ST-REVOKE-1", revokeStanza.GetAttr("id"));
+        Assert.AreEqual("7", revokeStanza.GetAttr("edit"));
         Assert.IsNull(revokeStanza.GetChild("meta"));
 
         // 4) SendStatusReactionAsync: goes pairwise DM to author without <meta status_setting>
@@ -486,5 +487,106 @@ public sealed class StatusOrchestrationTests
         // Local SetUserStatusMutedAsync pushes mutation and updates StatusClient dictionary
         await aliceStatus.SetUserStatusMutedAsync(syncd, aliceLid, true);
         Assert.IsTrue(aliceStatus.IsUserMuted(aliceLid));
+    }
+
+    [TestMethod]
+    public async Task StatusClient_RotatesSenderKey_WhenAudienceShrinks_And_ValidatesRevokeAndNoRecipient()
+    {
+        await using var aliceDb = new SqliteBackend(":memory:");
+        await using var bobDb = new SqliteBackend(":memory:");
+        await using var charlieDb = new SqliteBackend(":memory:");
+        DeviceCredentials aliceCreds = await SetupNodeCredentialsAsync(aliceDb, "15550000011", "100000000000031", 0);
+        DeviceCredentials bobCreds = await SetupNodeCredentialsAsync(bobDb, "15550000012", "100000000000032", 0);
+        DeviceCredentials charlieCreds = await SetupNodeCredentialsAsync(charlieDb, "15550000013", "100000000000033", 0);
+
+        Jid aliceLid = aliceCreds.Lid!.Value.ToNonAd();
+        Jid bobLid = bobCreds.Lid!.Value.ToNonAd();
+        Jid charlieLid = charlieCreds.Lid!.Value.ToNonAd();
+
+        await aliceDb.Protocol.SaveDeviceListAsync(aliceLid.ToString(), [0u]);
+        await aliceDb.Protocol.SaveDeviceListAsync(bobLid.ToString(), [0u]);
+        await aliceDb.Protocol.SaveDeviceListAsync(charlieLid.ToString(), [0u]);
+
+        var aliceCache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+
+        var usync = new UsyncClient(wire.Iq, aliceDb, aliceCache);
+        var preKeyFetcher = new PreKeyFetchClient(wire.Iq, aliceDb, aliceCache, aliceCreds);
+        var retry = new RetryCoordinator(wire.Socket, aliceDb, preKeyFetcher, aliceCache, aliceCreds, e => events.Writer.WriteAsync(e));
+        var sender = new MessageSender(wire.Socket, usync, preKeyFetcher, aliceDb, aliceCache, aliceCreds, retry);
+        var statusClient = new StatusClient(wire.Socket, usync, preKeyFetcher, sender, aliceDb, aliceCache, aliceCreds, retry);
+
+        // RevokeStatusAsync must reject MessageIdOverride == targetMessageId
+        await Assert.ThrowsExceptionAsync<ArgumentException>(() =>
+            statusClient.RevokeStatusAsync("ST-TARGET", [bobLid], new StatusSendOptions(MessageIdOverride: "ST-TARGET")));
+
+        byte[] bobOtpk1 = PreKeyManager.DecodePreKeyRecord((await bobDb.Signal.GetPreKeyAsync(1))!).KeyPair.PublicKey;
+        byte[] charlieOtpk1 = PreKeyManager.DecodePreKeyRecord((await charlieDb.Signal.GetPreKeyAsync(1))!).KeyPair.PublicKey;
+
+        // 1) Send to [Bob, Charlie]
+        Task<SendMessageResult> firstSend = statusClient.SendTextStatusAsync(
+            "For both",
+            [bobLid, charlieLid],
+            options: new StatusSendOptions(MessageIdOverride: "ST-BOTH-1"));
+        Node pkReq1 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = pkReq1.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("list", new[]
+            {
+                BuildPreKeyUserNode(bobLid, bobCreds, 1, bobOtpk1),
+                BuildPreKeyUserNode(charlieLid, charlieCreds, 1, charlieOtpk1)
+            })
+        }));
+        Node stanza1 = await wire.ReadClientNodeAsync();
+        await firstSend;
+
+        // Charlie learns the initial sender key
+        Node charlieSkdmEnc = stanza1.GetChild("participants")!.GetChildren("to").Single(n => n.GetAttr("jid") == charlieLid.ToString()).GetChild("enc")!;
+        KeyPair charlieOtpkPair = PreKeyManager.DecodePreKeyRecord((await charlieDb.Signal.GetPreKeyAsync(1))!).KeyPair;
+        (byte[] decSkdmCharlie, _) = SignalCipher.DecryptPreKey(
+            WhatsApp.Protocol.Signal.PreKeySignalMessage.Parse(((NodeContent.BytesContent)charlieSkdmEnc.Content!).Bytes),
+            charlieCreds.IdentityKey, charlieCreds.SignedPreKey, charlieOtpkPair, null);
+        Message charlieSkdmMsg = Message.Parser.ParseFrom(MessageFraming.UnpadMessage(decSkdmCharlie));
+        var charlieReceiverSk = new SenderKeyRecord();
+        SenderKeyCipher.ProcessDistribution(charlieReceiverSk, charlieSkdmMsg.SenderKeyDistributionMessage.AxolotlSenderKeyDistributionMessage.ToByteArray());
+
+        // 2) Send to [Bob] only -> Charlie removed from audience -> must rotate sender key and redistribute SKDM to Bob!
+        Task<SendMessageResult> secondSend = statusClient.SendTextStatusAsync(
+            "Only Bob",
+            [bobLid],
+            options: new StatusSendOptions(MessageIdOverride: "ST-BOB-ONLY"));
+        Node stanza2 = await wire.ReadClientNodeAsync();
+        await secondSend;
+
+        Node[] tos2 = stanza2.GetChild("participants")!.GetChildren("to").ToArray();
+        Node? bobSkdm2 = tos2.Single(n => n.GetAttr("jid") == bobLid.ToString()).GetChild("enc");
+        Assert.IsNotNull(bobSkdm2, "Sender key should rotate and re-distribute SKDM to Bob when Charlie is removed.");
+
+        // Charlie's old sender key must fail to decrypt the rotated skmsg
+        byte[] skmsg2 = ((NodeContent.BytesContent)stanza2.GetChild("enc")!.Content!).Bytes;
+        Assert.ThrowsException<KeyNotFoundException>(() => SenderKeyCipher.Decrypt(charlieReceiverSk, skmsg2));
+
+        // 3) If all SKDM targets are rejected (406) and no primary device already has the key, throw InvalidOperationException
+        Jid daveLid = Jid.Parse("100000000000034@lid");
+        await aliceDb.Protocol.SaveDeviceListAsync(daveLid.ToString(), [0u]);
+        // Send to Dave only (audience shrinks from [Bob] to [Dave], triggering rotation so Dave needs SKDM)
+        Task<SendMessageResult> failSend = statusClient.SendTextStatusAsync(
+            "Nobody can decrypt",
+            [daveLid],
+            options: new StatusSendOptions(MessageIdOverride: "ST-FAIL-1"));
+        Node pkReq3 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = pkReq3.GetAttr("id")!, ["type"] = "result" }, new[]
+        {
+            new Node("list", new[]
+            {
+                new Node("user", new Dictionary<string, NodeValue> { ["jid"] = daveLid }, new[]
+                {
+                    new Node("error", new Dictionary<string, NodeValue> { ["code"] = "406", ["text"] = "not-acceptable" })
+                })
+            })
+        }));
+        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => failSend);
     }
 }

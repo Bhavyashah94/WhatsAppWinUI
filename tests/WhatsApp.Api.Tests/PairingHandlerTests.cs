@@ -354,7 +354,15 @@ public sealed class PairingHandlerTests
         Assert.IsNotNull(diNode);
         Assert.AreEqual("7", diNode.GetAttr("key-index"));
         byte[] wireSigned = ((NodeContent.BytesContent)diNode.Content!).Bytes;
-        Assert.IsTrue(PairingCrypto.ValidateSignedDeviceIdentity(wireSigned, creds.IdentityKey.PublicKey));
+        Assert.IsNotNull(creds.AccountIdentityBytes);
+        Assert.IsTrue(PairingCrypto.ValidateSignedDeviceIdentity(creds.AccountIdentityBytes, creds.IdentityKey.PublicKey));
+        var storedIdentity = global::Whatsapp.ADVSignedDeviceIdentity.Parser.ParseFrom(creds.AccountIdentityBytes);
+        var wireIdentity = global::Whatsapp.ADVSignedDeviceIdentity.Parser.ParseFrom(wireSigned);
+        Assert.IsFalse(wireIdentity.HasAccountSignatureKey);
+        Assert.IsTrue(PairingCrypto.ValidateSignedDeviceIdentity(
+            wireSigned,
+            creds.IdentityKey.PublicKey,
+            storedIdentity.AccountSignatureKey.Span));
 
         // QR rotation timer must be cancelled
         Assert.AreEqual(0, time.ActiveTimerCount);

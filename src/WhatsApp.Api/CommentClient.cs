@@ -74,9 +74,19 @@ public sealed class CommentClient
             throw new InvalidOperationException($"Missing 32-byte parent messageSecret for '{parentKey.Id}'.");
         }
 
-        string parentSender = parentKey.HasParticipant && !string.IsNullOrEmpty(parentKey.Participant)
-            ? Jid.Parse(parentKey.Participant).ToNonAdString()
-            : commenter.ToString();
+        string parentSender;
+        if (parentKey.HasParticipant && !string.IsNullOrEmpty(parentKey.Participant))
+        {
+            parentSender = Jid.Parse(parentKey.Participant).ToNonAdString();
+        }
+        else if (parentKey.FromMe)
+        {
+            parentSender = commenter.ToString();
+        }
+        else
+        {
+            throw new ArgumentException("Parent MessageKey must specify Participant when FromMe is false.", nameof(parentKey));
+        }
 
         (byte[] encPayload, byte[] iv12) = AddonEncryption.EncryptComment(
             commentBody,
@@ -86,14 +96,20 @@ public sealed class CommentClient
             commenter.ToString());
 
         MessageKey keyCopy = parentKey.Clone();
-        if (!keyCopy.HasParticipant || string.IsNullOrEmpty(keyCopy.Participant))
+        if (!keyCopy.HasRemoteJid || string.IsNullOrEmpty(keyCopy.RemoteJid))
         {
-            keyCopy.Participant = parentSender;
+            keyCopy.RemoteJid = groupJid.ToNonAdString();
         }
+        keyCopy.Participant = parentSender;
 
         byte[] commentSecret = RandomNumberGenerator.GetBytes(32);
         Message envelope = BroadcastIqs.BuildEncCommentMessage(keyCopy, encPayload, iv12, commentSecret);
-        SendMessageResult res = await _messageSender.SendGroupMessageAsync(groupJid, envelope, groupParticipants, ct: ct).ConfigureAwait(false);
+        SendMessageResult res = await _messageSender.SendGroupMessageAsync(
+            groupJid,
+            envelope,
+            groupParticipants,
+            addressingMode: commenter.IsLid() ? "lid" : null,
+            ct: ct).ConfigureAwait(false);
 
         long nowSec = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
         await _backend.MsgSecrets.PutMsgSecretsAsync([(res.MessageId, commentSecret, nowSec)], ct).ConfigureAwait(false);

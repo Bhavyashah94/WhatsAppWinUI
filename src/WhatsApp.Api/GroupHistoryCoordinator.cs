@@ -159,8 +159,21 @@ public sealed class GroupHistoryCoordinator
                 new GroupHistoryShareOutcome(GroupHistoryShareStatus.Skipped, GroupHistorySkipReason.NoEligibleMessages));
         }
 
+        var receiverKeySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Jid hr in historyReceivers)
+        {
+            receiverKeySet.Add(hr.ToNonAdString());
+            GroupParticipantInfo? matched = ctx.Metadata.Participants.FirstOrDefault(p => MatchParticipant(p, hr));
+            if (matched is not null)
+            {
+                receiverKeySet.Add(matched.Jid.ToNonAdString());
+                if (matched.PhoneNumber is Jid pn) receiverKeySet.Add(pn.ToNonAdString());
+                if (matched.Lid is Jid lid) receiverKeySet.Add(lid.ToNonAdString());
+            }
+        }
+
         var nonReceivers = addResults
-            .Where(r => r.IsOk && !historyReceivers.Any(hr => string.Equals(hr.ToNonAdString(), r.Jid.ToNonAdString(), StringComparison.OrdinalIgnoreCase)))
+            .Where(r => r.IsOk && !receiverKeySet.Contains(r.Jid.ToNonAdString()))
             .Select(r => r.Jid.ToNonAdString())
             .ToArray();
 
@@ -265,21 +278,14 @@ public sealed class GroupHistoryCoordinator
             return new GroupHistoryShareOutcome(GroupHistoryShareStatus.Skipped, skipReason);
         }
 
-        foreach (Jid r in prepared.Recipients)
+        if (!HasValidPendingRecipients(ctx.Metadata, prepared.Recipients))
         {
-            GroupParticipantInfo? member = ctx.Metadata.Participants.FirstOrDefault(p =>
-                string.Equals(p.Jid.ToNonAdString(), r.ToNonAdString(), StringComparison.OrdinalIgnoreCase)
-                || (p.PhoneNumber is Jid pn && string.Equals(pn.ToNonAdString(), r.ToNonAdString(), StringComparison.OrdinalIgnoreCase))
-                || (p.Lid is Jid l && string.Equals(l.ToNonAdString(), r.ToNonAdString(), StringComparison.OrdinalIgnoreCase)));
-
-            if (member is null || member.Details?.GroupHistorySent == true)
-            {
-                return new GroupHistoryShareOutcome(GroupHistoryShareStatus.Skipped, GroupHistorySkipReason.NoOptedInSuccessfulRecipients);
-            }
+            return new GroupHistoryShareOutcome(GroupHistoryShareStatus.Skipped, GroupHistorySkipReason.NoOptedInSuccessfulRecipients);
         }
 
         long now = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
-        if (prepared.MessageCount > ctx.Limits.MaxMessages
+        if (prepared.MessageCount <= 0
+            || prepared.MessageCount > ctx.Limits.MaxMessages
             || prepared.OldestTimestamp < Math.Max(0, now - ctx.Limits.TimeWindowSeconds))
         {
             return new GroupHistoryShareOutcome(GroupHistoryShareStatus.Skipped, GroupHistorySkipReason.NoEligibleMessages);
@@ -320,6 +326,12 @@ public sealed class GroupHistoryCoordinator
         if (ctx.Skip is { } skipReason)
         {
             return new GroupHistoryShareOutcome(GroupHistoryShareStatus.Skipped, skipReason);
+        }
+
+        if (retry.Stage != GroupHistoryRetryStage.Notice
+            && !HasValidPendingRecipients(ctx.Metadata, retry.Recipients))
+        {
+            return new GroupHistoryShareOutcome(GroupHistoryShareStatus.Skipped, GroupHistorySkipReason.NoOptedInSuccessfulRecipients);
         }
 
         long now = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
@@ -383,6 +395,7 @@ public sealed class GroupHistoryCoordinator
                         token.Recipients,
                         token.BundleMessage,
                         messageId: token.BundleMessageId,
+                        addressingMode: knownMetadata?.AddressingMode,
                         awaitServerAck: true,
                         ct: ct).ConfigureAwait(false);
                 }
@@ -515,7 +528,9 @@ public sealed class GroupHistoryCoordinator
             (_credentials.Pn is Jid pn && MatchParticipant(p, pn))
             || (_credentials.Lid is Jid lid && MatchParticipant(p, lid)));
 
-        if (ownParticipant is null || !GroupHistoryCodec.CanUserShareHistory(ownParticipant.IsAdmin, metadata.ShareHistoryMode))
+        if (ownParticipant is null
+            || (!ownParticipant.IsAdmin && metadata.IsDefaultSubGroup)
+            || !GroupHistoryCodec.CanUserShareHistory(ownParticipant.IsAdmin, metadata.ShareHistoryMode))
         {
             return (metadata, null!, GroupHistorySkipReason.SenderNotAuthorized);
         }
@@ -575,6 +590,23 @@ public sealed class GroupHistoryCoordinator
             }
         }
         return list;
+    }
+
+    private static bool HasValidPendingRecipients(GroupMetadata metadata, IReadOnlyList<Jid> recipients)
+    {
+        if (recipients.Count == 0)
+        {
+            return false;
+        }
+        foreach (Jid r in recipients)
+        {
+            GroupParticipantInfo? member = metadata.Participants.FirstOrDefault(p => MatchParticipant(p, r));
+            if (member is null || member.Details?.GroupHistorySent == true)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static bool MatchParticipant(GroupParticipantInfo p, Jid user)

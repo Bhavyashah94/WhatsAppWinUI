@@ -53,6 +53,24 @@ public static class StatusStanzas
         return inner.ProtocolMessage.Key?.Id;
     }
 
+    public static string? InferStatusEditAttribute(Message message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        Message inner = MessageStanzas.UnwrapClassificationMessage(message);
+        if (inner.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.Revoke
+            || inner.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.MessageUnschedule)
+        {
+            return "7";
+        }
+        if (inner.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.MessageEdit
+            || inner.ProtocolMessage?.EditedMessage is not null
+            || inner.EditedMessage is not null)
+        {
+            return "1";
+        }
+        return null;
+    }
+
     /// <summary>
     /// Deduplicates resolved user JIDs and guarantees the sender's own JID is included.
     /// </summary>
@@ -104,7 +122,8 @@ public static class StatusStanzas
         StatusPrivacySetting privacy = StatusPrivacySetting.Contacts,
         string? addressingMode = "lid",
         byte[]? deviceIdentityBytes = null,
-        ReportingTokenResult? reportingToken = null)
+        ReportingTokenResult? reportingToken = null,
+        string? editAttribute = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(messageId);
         ArgumentNullException.ThrowIfNull(audienceUsers);
@@ -112,7 +131,8 @@ public static class StatusStanzas
 
         string stanzaType = MessageStanzas.ClassifyStanzaType(message);
         string? mediaType = MessageStanzas.ClassifyMediaType(message);
-        bool hideDecryptFail = MessageStanzas.ShouldHideDecryptFail(message);
+        string? resolvedEdit = editAttribute ?? InferStatusEditAttribute(message);
+        bool hideDecryptFail = MessageStanzas.ShouldHideDecryptFail(message, resolvedEdit);
 
         var participantNodes = new List<Node>();
         var usersCoveredBySkdm = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -138,11 +158,12 @@ public static class StatusStanzas
             }
         }
 
-        var children = new List<Node>
+        var children = new List<Node>();
+        if (participantNodes.Count > 0)
         {
-            new("participants", participantNodes),
-            MessageStanzas.BuildEncryptedEncNode("skmsg", skmsgCiphertext, mediaType, hideDecryptFail)
-        };
+            children.Add(new Node("participants", participantNodes));
+        }
+        children.Add(MessageStanzas.BuildEncryptedEncNode("skmsg", skmsgCiphertext, mediaType, hideDecryptFail));
 
         if (StatusCarriesPrivacyMeta(message))
         {
@@ -168,6 +189,10 @@ public static class StatusStanzas
             ["to"] = StatusBroadcastJid,
             ["type"] = stanzaType
         };
+        if (!string.IsNullOrEmpty(resolvedEdit))
+        {
+            attrs["edit"] = resolvedEdit;
+        }
         if (!string.IsNullOrEmpty(addressingMode))
         {
             attrs["addressing_mode"] = addressingMode;
@@ -281,20 +306,25 @@ public static class StatusStanzas
         };
     }
 
-    public static Message BuildStatusRevoke(string targetMessageId)
+    public static Message BuildStatusRevoke(string targetMessageId, Jid? participant = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(targetMessageId);
+        var key = new MessageKey
+        {
+            RemoteJid = StatusBroadcastJid.ToString(),
+            FromMe = true,
+            Id = targetMessageId
+        };
+        if (participant is { } author)
+        {
+            key.Participant = author.ToNonAdString();
+        }
         return new Message
         {
             ProtocolMessage = new Message.Types.ProtocolMessage
             {
                 Type = Message.Types.ProtocolMessage.Types.Type.Revoke,
-                Key = new MessageKey
-                {
-                    RemoteJid = StatusBroadcastJid.ToString(),
-                    FromMe = true,
-                    Id = targetMessageId
-                }
+                Key = key
             }
         };
     }

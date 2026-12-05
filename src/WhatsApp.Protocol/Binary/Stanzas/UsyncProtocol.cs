@@ -94,6 +94,12 @@ public sealed record UsyncBotProfileInfo(
     string? CreatorProfileUrl = null,
     string? PosingAsProfessional = null);
 
+public sealed record UsyncTextStatusInfo(
+    string? Text,
+    string? Emoji,
+    int? EphemeralDurationSeconds,
+    string? LastUpdateTime);
+
 public sealed class UsyncUserResult
 {
     public Jid? Jid { get; init; }
@@ -114,6 +120,8 @@ public sealed class UsyncUserResult
     public IReadOnlyList<UsyncDeviceInfo> Devices { get; init; } = Array.Empty<UsyncDeviceInfo>();
     public UsyncDisappearingModeInfo? DisappearingMode { get; init; }
     public UsyncBotProfileInfo? BotProfile { get; init; }
+    public UsyncTextStatusInfo? TextStatus { get; init; }
+    public IReadOnlyDictionary<string, string>? Features { get; init; }
     public IReadOnlyDictionary<string, UsyncSubprotocolError> Errors { get; init; } =
         new Dictionary<string, UsyncSubprotocolError>(StringComparer.Ordinal);
 }
@@ -230,8 +238,12 @@ public static class UsyncProtocol
         {
             queryChildren.Add(new Node("disappearing_mode"));
         }
-        if (protocols.HasFlag(UsyncProtocolSet.Feature) && features is { Count: > 0 })
+        if (protocols.HasFlag(UsyncProtocolSet.Feature))
         {
+            if (features is null || features.Count == 0)
+            {
+                throw new ArgumentException("At least one feature name is required when UsyncProtocolSet.Feature is set.", nameof(features));
+            }
             queryChildren.Add(new Node("feature", features.Select(f => new Node(f)).ToArray()));
         }
         if (protocols.HasFlag(UsyncProtocolSet.Bot))
@@ -293,7 +305,7 @@ public static class UsyncProtocol
             }
 
             if (protocols.HasFlag(UsyncProtocolSet.Devices)
-                && (u.DeviceHash is not null || u.TimestampSeconds.HasValue || u.ExpectedTimestampSeconds.HasValue))
+                && (!string.IsNullOrEmpty(u.DeviceHash) || u.TimestampSeconds.HasValue || u.ExpectedTimestampSeconds.HasValue))
             {
                 var dAttrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal);
                 if (!string.IsNullOrEmpty(u.DeviceHash))
@@ -321,11 +333,14 @@ public static class UsyncProtocol
                 uChildren.Add(new Node("username", new Dictionary<string, NodeValue> { ["username"] = StripLeadingAt(u.Username) }));
             }
 
-            if (protocols.HasFlag(UsyncProtocolSet.Bot) && !string.IsNullOrEmpty(u.PersonaId))
+            if (protocols.HasFlag(UsyncProtocolSet.Bot))
             {
+                Dictionary<string, NodeValue>? profileAttrs = !string.IsNullOrEmpty(u.PersonaId)
+                    ? new Dictionary<string, NodeValue> { ["persona_id"] = u.PersonaId }
+                    : null;
                 uChildren.Add(new Node("bot", new[]
                 {
-                    new Node("profile", new Dictionary<string, NodeValue> { ["persona_id"] = u.PersonaId })
+                    new Node("profile", profileAttrs)
                 }));
             }
 
@@ -519,6 +534,8 @@ public static class UsyncProtocol
         var devices = new List<UsyncDeviceInfo>();
         UsyncDisappearingModeInfo? dm = null;
         UsyncBotProfileInfo? botProfile = null;
+        UsyncTextStatusInfo? textStatus = null;
+        IReadOnlyDictionary<string, string>? featuresMap = null;
         var errors = new Dictionary<string, UsyncSubprotocolError>(StringComparer.Ordinal);
 
         if (userNode.GetChild("contact") is { } contactNode)
@@ -584,12 +601,25 @@ public static class UsyncProtocol
             }
             else
             {
-                statusText = statusNode.Content switch
-                {
-                    NodeContent.StringContent sc => sc.Text,
-                    NodeContent.BytesContent bc => Encoding.UTF8.GetString(bc.Bytes),
-                    _ => null
-                };
+                statusText = ReadText(statusNode);
+            }
+        }
+
+        if (userNode.GetChild("text_status") is { } textStatusNode)
+        {
+            if (textStatusNode.GetChild("error") is { } err)
+            {
+                errors["text_status"] = ParseError(err);
+            }
+            else
+            {
+                string? tsText = textStatusNode.GetAttr("text");
+                string? tsEmoji = textStatusNode.GetChild("emoji")?.GetAttr("content");
+                int? tsDuration = int.TryParse(textStatusNode.GetAttr("ephemeral_duration_sec"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int dur)
+                    ? dur
+                    : null;
+                string? tsUpdated = textStatusNode.GetAttr("last_update_time");
+                textStatus = new UsyncTextStatusInfo(tsText, tsEmoji, tsDuration, tsUpdated);
             }
         }
 
@@ -599,9 +629,9 @@ public static class UsyncProtocol
             {
                 errors["username"] = ParseError(err);
             }
-            else if (usernameNode.Content is NodeContent.StringContent sc && !string.IsNullOrEmpty(sc.Text))
+            else if (ReadText(usernameNode) is { Length: > 0 } unText)
             {
-                username = sc.Text;
+                username = unText;
             }
         }
 
@@ -666,6 +696,26 @@ public static class UsyncProtocol
             }
         }
 
+        if (userNode.GetChild("feature") is { } featureNode)
+        {
+            if (featureNode.GetChild("error") is { } err)
+            {
+                errors["feature"] = ParseError(err);
+            }
+            else if (featureNode.Content is NodeContent.NodesContent fc)
+            {
+                var map = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (Node fChild in fc.Nodes)
+                {
+                    if (fChild.GetAttr("value") is { } val)
+                    {
+                        map[fChild.Tag] = val;
+                    }
+                }
+                featuresMap = map;
+            }
+        }
+
         return new UsyncUserResult
         {
             Jid = jid,
@@ -686,18 +736,21 @@ public static class UsyncProtocol
             Devices = devices,
             DisappearingMode = dm,
             BotProfile = botProfile,
+            TextStatus = textStatus,
+            Features = featuresMap,
             Errors = errors
         };
     }
 
+    private static string? ReadText(Node? n) => n?.Content switch
+    {
+        NodeContent.StringContent sc => sc.Text,
+        NodeContent.BytesContent bc => Encoding.UTF8.GetString(bc.Bytes),
+        _ => null
+    };
+
     private static UsyncBotProfileInfo ParseBotProfile(Node prof)
     {
-        static string? ReadText(Node? n) => n?.Content switch
-        {
-            NodeContent.StringContent sc => sc.Text,
-            NodeContent.BytesContent bc => Encoding.UTF8.GetString(bc.Bytes),
-            _ => null
-        };
 
         var prompts = new List<UsyncBotPrompt>();
         if (prof.GetChild("prompts") is { } promptsNode)

@@ -224,4 +224,24 @@ public sealed class GroupCallProtocolTests
         Assert.AreEqual(ScreenShareState.Started, ssParsed.ScreenShare!.State);
         Assert.AreEqual(77u, ssParsed.ScreenShare.ScreenShareId);
     }
+
+    [TestMethod]
+    public void CallLinkCreateAck_AllowsOmittedMediaAndZeroError()
+    {
+        var ackNoMedia = new Node("ack",
+            new Dictionary<string, NodeValue> { ["class"] = "call", ["type"] = "link_create", ["error"] = "0" },
+            new Node[] { new Node("link_create", new Dictionary<string, NodeValue> { ["token"] = "tok-nomedia" }) });
+
+        CallLink parsedDefault = GroupCallStanzas.ParseCallLinkCreateAck(ackNoMedia);
+        Assert.AreEqual("tok-nomedia", parsedDefault.Token);
+        Assert.AreEqual(CallLinkMedia.Audio, parsedDefault.Media);
+
+        CallLink parsedVideo = GroupCallStanzas.ParseCallLinkCreateAck(ackNoMedia, CallLinkMedia.Video);
+        Assert.AreEqual(CallLinkMedia.Video, parsedVideo.Media);
+
+        var ackError = new Node("ack",
+            new Dictionary<string, NodeValue> { ["class"] = "call", ["type"] = "link_create", ["error"] = "404" },
+            new Node[] { new Node("link_create", new Dictionary<string, NodeValue> { ["token"] = "tok-err" }) });
+        Assert.ThrowsException<InvalidDataException>(() => GroupCallStanzas.ParseCallLinkCreateAck(ackError));
+    }
 }

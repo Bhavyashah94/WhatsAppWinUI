@@ -29,12 +29,20 @@ public sealed class FlowClient
         _httpClient = httpClient;
     }
 
+    public Task<GalaxyFlowDataResult> GetFlowDataAsync(
+        Jid businessJid,
+        string flowId,
+        CancellationToken ct = default) =>
+        GetFlowDataAsync(businessJid, flowId, requireEndpointPublicKey: false, ct);
+
     public async Task<GalaxyFlowDataResult> GetFlowDataAsync(
         Jid businessJid,
         string flowId,
+        bool requireEndpointPublicKey,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        ct.ThrowIfCancellationRequested();
 
         Jid normalizedBiz = businessJid.ToNonAd();
         if (normalizedBiz.IsLid()
@@ -55,7 +63,35 @@ public sealed class FlowClient
             throw new BusinessCatalogException("WhatsApp Flow metadata query returned no data.");
         }
 
-        return GalaxyFlowStanzas.ParseGetFlowDataResponse(data);
+        GalaxyFlowDataResult result = GalaxyFlowStanzas.ParseGetFlowDataResponse(data);
+        if (result.Flows.Count == 0)
+        {
+            throw new BusinessCatalogException("WhatsApp Flow metadata query returned empty flow data (METADATA_EMPTY_RESPONSE).");
+        }
+
+        if (requireEndpointPublicKey
+            && (result.EndpointPublicKey is null
+                || string.IsNullOrEmpty(result.EndpointPublicKey.KeyPem)
+                || string.IsNullOrEmpty(result.EndpointPublicKey.Signature)))
+        {
+            throw new BusinessCatalogException("WhatsApp Flow metadata is missing a valid endpoint public key or signature (METADATA_INVALID_PUBLIC_KEY).");
+        }
+
+        bool foundFlow = false;
+        foreach (GalaxyFlowMetadata flow in result.Flows)
+        {
+            if (string.Equals(flow.FlowId, flowId, StringComparison.Ordinal))
+            {
+                foundFlow = true;
+                break;
+            }
+        }
+        if (!foundFlow)
+        {
+            throw new BusinessCatalogException($"WhatsApp Flow metadata did not contain flow ID '{flowId}' (METADATA_INVALID_EXTENSIONS_ID).");
+        }
+
+        return result;
     }
 
     public async Task<JsonElement> FetchFlowJsonAsync(
@@ -63,6 +99,7 @@ public sealed class FlowClient
         string? baseOrigin = null,
         CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         IHttpClient http = RequireHttpClient();
         Uri uri = GalaxyFlowStanzas.BuildFlowJsonUri(flowId, baseOrigin);
         byte[] bytes = await http.GetBytesAsync(uri, IHttpClient.DefaultMaxGetBytes, ct).ConfigureAwait(false);
@@ -79,10 +116,11 @@ public sealed class FlowClient
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(endpointUrl);
+        ct.ThrowIfCancellationRequested();
         IHttpClient http = RequireHttpClient();
 
-        byte[] keyBytes = aesKey ?? RandomNumberGenerator.GetBytes(16);
-        byte[] ivBytes = iv ?? RandomNumberGenerator.GetBytes(16);
+        byte[] keyBytes = aesKey is { Length: > 0 } ? aesKey : RandomNumberGenerator.GetBytes(16);
+        byte[] ivBytes = iv is { Length: > 0 } ? iv : RandomNumberGenerator.GetBytes(16);
 
         EncryptedFlowRequestPayload reqPayload = GalaxyFlowStanzas.EncryptFlowEndpointPayload(
             payloadJson,

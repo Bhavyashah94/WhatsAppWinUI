@@ -113,6 +113,40 @@ public sealed class PrivacyAndAccountSchemasProtocolTests
                 new Node("category", new Dictionary<string, NodeValue> { ["name"] = "last", ["value"] = "contact_blacklist", ["dhash"] = "dh-2" })
             })
         })).Dhash);
+
+        // Canonical dhash fallback to "none" when null/empty (WAWebSetPrivacyJob)
+        Node setNullDhash = PrivacyProtocol.BuildSetPrivacyWithDisallowedList(
+            "p-2",
+            PrivacyCategory.Last,
+            string.Empty,
+            [new DisallowedListUserEntry(DisallowedListAction.Remove, Jid.Parse("100000000000002@lid"))]);
+        Assert.AreEqual("none", setNullDhash.GetChild("privacy")?.GetChild("category")?.GetAttr("dhash"));
+
+        // Per-category error in setPrivacy response throws InvalidDataException (WAWebSetPrivacyJob)
+        Assert.ThrowsException<InvalidDataException>(() => PrivacyProtocol.ParseSetPrivacyResponse(new Node("iq", null, new[]
+        {
+            new Node("privacy", new[]
+            {
+                new Node("category", new Dictionary<string, NodeValue> { ["name"] = "last", ["value"] = "error" }, new[]
+                {
+                    new Node("error", new Dictionary<string, NodeValue> { ["code"] = "400", ["text"] = "bad-request" })
+                })
+            })
+        })));
+
+        // Optional trigger attr on remove-companion-device (WAWebUnpairDeviceJob)
+        Node remTrigger = DeviceManagementIq.BuildRemoveCompanionDevice("r-2", Jid.Parse("15550000001:2@s.whatsapp.net"), "user_initiated", "user_action");
+        Assert.AreEqual("user_action", remTrigger.GetChild("remove-companion-device")?.GetAttr("trigger"));
+
+        // Canonical <report id="..."/> response parsing (WASmaxInSpamReportIdMixin)
+        Assert.AreEqual("rep-123", SpamReportIq.ParseReportSpamResponse(new Node("iq", null, new[]
+        {
+            new Node("report", new Dictionary<string, NodeValue> { ["id"] = "rep-123" })
+        })).ReportId);
+        Assert.AreEqual("rep-legacy", SpamReportIq.ParseReportSpamResponse(new Node("iq", null, new[]
+        {
+            new Node("report_id", null, "rep-legacy")
+        })).ReportId);
     }
 
     [TestMethod]
@@ -124,6 +158,9 @@ public sealed class PrivacyAndAccountSchemasProtocolTests
         CollectionAssert.AreEqual(
             System.Text.Encoding.UTF8.GetBytes("[\"setting_disableLinkPreviews\"]"),
             AppStateSchemas.DisableLinkPreviews.BuildIndex());
+        CollectionAssert.AreEqual(
+            System.Text.Encoding.UTF8.GetBytes("[\"setting_channels_personalised_recommendation_optout\"]"),
+            AppStateSchemas.ChannelsPersonalisedRecommendation.BuildIndex());
         Assert.ThrowsException<ArgumentException>(() => AppStateSchemas.Archive.BuildIndex());
 
         var spk = new byte[32];
@@ -142,5 +179,137 @@ public sealed class PrivacyAndAccountSchemasProtocolTests
         Assert.AreEqual(52, fpA.ScannableQrBytes.Length);
         Assert.AreEqual(fpA.DisplayableDigits, fpB.DisplayableDigits);
         Assert.IsTrue(fpA.Matches(fpB.ScannableQrBytes));
+    }
+
+    [TestMethod]
+    public void SafetyNumber_CanonicalV3V4_Identifiers_MultiDevice_Qr_And_Validation()
+    {
+        // PN identifier regex: country code + last 4-6 digits; non-matching falls back to full JID
+        Jid localPn = Jid.Parse("15551234567@s.whatsapp.net");
+        Jid remotePn = Jid.Parse("447911123456@s.whatsapp.net");
+        CollectionAssert.AreEqual(
+            System.Text.Encoding.UTF8.GetBytes("1234567"),
+            SafetyNumber.BuildPnIdentifier(localPn));
+        CollectionAssert.AreEqual(
+            System.Text.Encoding.UTF8.GetBytes("44123456"),
+            SafetyNumber.BuildPnIdentifier(remotePn));
+        CollectionAssert.AreEqual(
+            System.Text.Encoding.UTF8.GetBytes("0@s.whatsapp.net"),
+            SafetyNumber.BuildPnIdentifier("0", "0@s.whatsapp.net"));
+
+        Jid localLid = Jid.Parse("100001@lid");
+        Jid remoteLid = Jid.Parse("200002@lid");
+        CollectionAssert.AreEqual(System.Text.Encoding.UTF8.GetBytes("100001"), SafetyNumber.BuildLidNumericIdentifier(localLid));
+        CollectionAssert.AreEqual(System.Text.Encoding.UTF8.GetBytes("100001@lid"), SafetyNumber.BuildLidQrIdentifier(localLid));
+
+        // Multi-device key serialization sorts lexicographically
+        byte[] k1 = SafetyNumber.PrefixCurve25519Key(Curve25519.GenerateKeyPair().PublicKey);
+        byte[] k2 = SafetyNumber.PrefixCurve25519Key(Curve25519.GenerateKeyPair().PublicKey);
+        byte[] kRemote = SafetyNumber.PrefixCurve25519Key(Curve25519.GenerateKeyPair().PublicKey);
+        CollectionAssert.AreEqual(
+            SafetyNumber.SerializeIdentityKeys([k1, k2]),
+            SafetyNumber.SerializeIdentityKeys([k2, k1]));
+
+        // Mutual verification data (local vs remote) with swapped perspective
+        IdentityVerificationData localData = SafetyNumber.ComputeVerificationData(new IdentityVerificationRequest(
+            LocalIdentityKeys: [k1, k2],
+            RemoteIdentityKeys: [kRemote],
+            LocalPnJid: localPn,
+            LocalLidJid: localLid,
+            LocalSerializedUsername: "AliceUser",
+            RemotePnJid: remotePn,
+            RemoteLidJid: remoteLid,
+            RemoteSerializedUsername: "BobUser",
+            EnableV3NumericCode: true,
+            EnableV4NumericCode: true,
+            HashIdentityKeysForQr: true));
+
+        IdentityVerificationData remoteDataV0 = SafetyNumber.ComputeVerificationData(new IdentityVerificationRequest(
+            LocalIdentityKeys: [kRemote],
+            RemoteIdentityKeys: [k2, k1],
+            LocalPnJid: remotePn,
+            LocalLidJid: remoteLid,
+            LocalSerializedUsername: "aliceuser".Replace("alice", "bob", StringComparison.Ordinal),
+            RemotePnJid: localPn,
+            RemoteLidJid: localLid,
+            RemoteSerializedUsername: "aliceuser",
+            EnableV3NumericCode: true,
+            EnableV4NumericCode: true,
+            HashIdentityKeysForQr: false));
+
+        Assert.IsNotNull(localData.NumericCodeV3);
+        Assert.IsNotNull(localData.NumericCodeV4);
+        Assert.AreEqual(60, localData.NumericCodeV3.Length);
+        Assert.AreEqual(60, localData.NumericCodeV4.Length);
+        Assert.AreEqual(localData.NumericCodeV3, remoteDataV0.NumericCodeV3);
+        Assert.AreEqual(localData.NumericCodeV4, remoteDataV0.NumericCodeV4);
+
+        // Standard validation fails on case-mismatched username, succeeds when exact
+        Assert.AreEqual(
+            FingerprintValidationResult.LocalUsernameMismatch,
+            SafetyNumber.ValidateFingerprint(remoteDataV0.QrCodeDisplay, localData.QrCodeVerify, isUsernameValidation: false));
+
+        // Username validation (m) compares usernames case-insensitively and handles swapped orientation
+        Assert.AreEqual(
+            FingerprintValidationResult.Success,
+            SafetyNumber.ValidateFingerprint(remoteDataV0.QrCodeDisplay, localData.QrCodeVerify, isUsernameValidation: true));
+
+        // V1 hashed QR also validates symmetrically
+        IdentityVerificationData remoteDataV1 = SafetyNumber.ComputeVerificationData(new IdentityVerificationRequest(
+            LocalIdentityKeys: [kRemote],
+            RemoteIdentityKeys: [k1, k2],
+            LocalPnJid: remotePn,
+            LocalLidJid: remoteLid,
+            LocalSerializedUsername: "BobUser",
+            RemotePnJid: localPn,
+            RemoteLidJid: localLid,
+            RemoteSerializedUsername: "AliceUser",
+            HashIdentityKeysForQr: true));
+
+        Assert.AreEqual(
+            FingerprintValidationResult.Success,
+            SafetyNumber.ValidateFingerprint(remoteDataV1.QrCodeDisplay, localData.QrCodeVerify, isUsernameValidation: false));
+
+        // Error cases: malformed, unexpected version, key mismatch, hosted mismatch
+        Assert.AreEqual(
+            FingerprintValidationResult.MalformedCode,
+            SafetyNumber.ValidateFingerprint(new byte[] { 0xFF, 0xFF, 0xFF }, localData.QrCodeVerify));
+
+        var badVersion = Whatsapp.CombinedFingerprint.Parser.ParseFrom(remoteDataV1.QrCodeDisplay);
+        badVersion.Version = 2;
+        Assert.AreEqual(
+            FingerprintValidationResult.UnexpectedVersionNew,
+            SafetyNumber.ValidateFingerprint(Google.Protobuf.MessageExtensions.ToByteArray(badVersion), localData.QrCodeVerify));
+
+        IdentityVerificationData wrongKeyData = SafetyNumber.ComputeVerificationData(new IdentityVerificationRequest(
+            LocalIdentityKeys: [SafetyNumber.PrefixCurve25519Key(Curve25519.GenerateKeyPair().PublicKey)],
+            RemoteIdentityKeys: [k1, k2],
+            LocalPnJid: remotePn,
+            LocalLidJid: remoteLid,
+            LocalSerializedUsername: "BobUser",
+            RemotePnJid: localPn,
+            RemoteLidJid: localLid,
+            RemoteSerializedUsername: "AliceUser",
+            HashIdentityKeysForQr: true));
+
+        Assert.AreEqual(
+            FingerprintValidationResult.RemoteKeysMismatch,
+            SafetyNumber.ValidateFingerprint(wrongKeyData.QrCodeDisplay, localData.QrCodeVerify));
+
+        IdentityVerificationData hostedMismatchData = SafetyNumber.ComputeVerificationData(new IdentityVerificationRequest(
+            LocalIdentityKeys: [kRemote],
+            RemoteIdentityKeys: [k1, k2],
+            LocalPnJid: remotePn,
+            LocalLidJid: remoteLid,
+            LocalSerializedUsername: "BobUser",
+            RemotePnJid: localPn,
+            RemoteLidJid: localLid,
+            RemoteSerializedUsername: "AliceUser",
+            IsMeHosted: true,
+            HashIdentityKeysForQr: true));
+
+        Assert.AreEqual(
+            FingerprintValidationResult.RemoteHostedDeviceMismatch,
+            SafetyNumber.ValidateFingerprint(hostedMismatchData.QrCodeDisplay, localData.QrCodeVerify));
     }
 }

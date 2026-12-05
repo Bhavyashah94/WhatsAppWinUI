@@ -126,7 +126,7 @@ public sealed class ChatActionsClient
             chatJid.ToNonAdString(),
             target.MessageId,
             BoolStr(target.FromMe),
-            ParticipantKey(target));
+            ParticipantKey(chatJid, target));
         var value = new SyncActionValue
         {
             Timestamp = NowMs(),
@@ -143,7 +143,7 @@ public sealed class ChatActionsClient
             chatJid.ToNonAdString(),
             target.MessageId,
             BoolStr(target.FromMe),
-            ParticipantKey(target));
+            ParticipantKey(chatJid, target));
         var act = new SyncActionValue.Types.DeleteMessageForMeAction { DeleteMedia = deleteMedia };
         if (target.TimestampSeconds > 0) act.MessageTimestamp = target.TimestampSeconds;
         var value = new SyncActionValue
@@ -263,6 +263,8 @@ public sealed class ChatActionsClient
 
     private long NowMs() => _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
     private static string BoolStr(bool flag) => flag ? "1" : "0";
-    private static string ParticipantKey(ChatMessageRef target) =>
-        target.FromMe || target.Participant is not Jid p ? "0" : p.ToNonAdString();
+    private static string ParticipantKey(Jid chatJid, ChatMessageRef target) =>
+        target.FromMe || chatJid.IsPn() || chatJid.IsLid() || target.Participant is not Jid p
+            ? "0"
+            : p.ToNonAdString();
 }

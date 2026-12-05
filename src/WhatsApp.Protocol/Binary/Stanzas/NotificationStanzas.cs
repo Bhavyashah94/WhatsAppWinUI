@@ -428,6 +428,22 @@ public static class NotificationStanzas
             return new ParsedContactsNotification(from, "remove", TryParseAttrJid(remNode, "jid") ?? from, null, null, null, null, ts);
         }
 
+        if (notification.GetChild("add") is { } addNode)
+        {
+            string? addHash = addNode.Content switch
+            {
+                NodeContent.BytesContent bc when bc.Bytes.Length > 0 => Convert.ToBase64String(bc.Bytes),
+                NodeContent.StringContent sc when sc.Text.Length > 0 => sc.Text,
+                _ => addNode.GetAttr("hash")
+            };
+            return new ParsedContactsNotification(from, "add", null, null, null, null, addHash, ts);
+        }
+
+        if (notification.GetChild("sync") is not null)
+        {
+            return new ParsedContactsNotification(from, "sync", null, null, null, null, null, ts);
+        }
+
         return null;
     }
 
@@ -514,6 +530,11 @@ public static class NotificationStanzas
             }
         }
 
+        if (devices.Count == 0)
+        {
+            return null;
+        }
+
         return new ParsedDevicesNotification(
             from,
             notification.GetAttr("id"),
@@ -576,7 +597,11 @@ public static class NotificationStanzas
             {
                 var pJids = new List<Jid>();
                 var pPns = new List<Jid>();
-                foreach (Node p in act.GetChildren("participant"))
+                Node participantContainer = act.Tag == "create" ? (act.GetChild("group") ?? act) : act;
+                IEnumerable<Node> participantNodes = act.Tag == "created_membership_requests"
+                    ? participantContainer.GetChildren("requested_user").Concat(participantContainer.GetChildren("participant"))
+                    : participantContainer.GetChildren("participant");
+                foreach (Node p in participantNodes)
                 {
                     if (TryParseAttrJid(p, "jid") is Jid pj)
                     {
@@ -590,7 +615,8 @@ public static class NotificationStanzas
                     }
                 }
 
-                string? actSubject = act.GetAttr("subject");
+                string? actSubject = act.GetAttr("subject")
+                    ?? (act.Tag == "create" ? act.GetChild("group")?.GetAttr("subject") : null);
                 string? actDesc = act.GetChild("body")?.Content switch
                 {
                     NodeContent.StringContent sc => sc.Text,
@@ -603,8 +629,10 @@ public static class NotificationStanzas
                     : (act.Tag == "not_ephemeral" ? 0u : null);
                 bool? toggle = act.Tag switch
                 {
-                    "locked" or "announcement" or "no_frequently_forwarded" or "allow_admin_reports" or "group_history" => true,
-                    "unlocked" or "not_announcement" or "frequently_forwarded_ok" or "not_allow_admin_reports" or "no_group_history" => false,
+                    "locked" or "announcement" or "no_frequently_forwarded" or "allow_admin_reports" or "group_history"
+                        or "suspended" or "allow_non_admin_sub_group_creation" or "group_safety_check" => true,
+                    "unlocked" or "not_announcement" or "frequently_forwarded_ok" or "not_allow_admin_reports" or "no_group_history"
+                        or "unsuspended" or "not_allow_non_admin_sub_group_creation" => false,
                     "membership_approval_mode" => string.Equals(act.GetChild("group_join")?.GetAttr("state"), "on", StringComparison.OrdinalIgnoreCase),
                     _ => null
                 };
@@ -648,7 +676,8 @@ public static class NotificationStanzas
             }
         }
 
-        string? subject = actionNode?.GetAttr("subject");
+        string? subject = actionNode?.GetAttr("subject")
+            ?? (actionNode?.Tag == "create" ? actionNode.GetChild("group")?.GetAttr("subject") : null);
 
         return new ParsedGroupNotification(
             from,

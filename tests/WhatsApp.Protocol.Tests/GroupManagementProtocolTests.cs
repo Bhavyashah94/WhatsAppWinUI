@@ -36,7 +36,7 @@ public sealed class GroupManagementProtocolTests
         Node partNode = createChild.GetChildren("participant").Single();
         Assert.AreEqual("100000000000002@lid", partNode.GetAttr("jid"));
         Assert.AreEqual("15550002222@s.whatsapp.net", partNode.GetAttr("phone_number"));
-        Assert.AreEqual("deadbeef", ((NodeContent.StringContent)partNode.GetChild("privacy")!.Content!).Text);
+        CollectionAssert.AreEqual(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }, ((NodeContent.BytesContent)partNode.GetChild("privacy")!.Content!).Bytes);
         Assert.AreEqual("Daily coordination", ((NodeContent.StringContent)createChild.GetChild("description")!.GetChild("body")!.Content!).Text);
 
         var serverGroupNode = new Node("group", new Dictionary<string, NodeValue>
@@ -98,6 +98,14 @@ public sealed class GroupManagementProtocolTests
         GroupQueryResult notMod = GroupManagementIq.ParseQueryGroupResponse(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }));
         Assert.IsFalse(notMod.IsModified);
         Assert.IsNull(notMod.Metadata);
+
+        // BuildAddParticipants emits phone_number for LID participants and raw-byte privacy token
+        Node addIq = GroupManagementIq.BuildAddParticipants("iq-add-1", groupJid,
+            [new GroupParticipantOptions(memberLid, memberPn, PrivacyToken: [0xDE, 0xAD, 0xBE, 0xEF])]);
+        Node addPart = addIq.GetChild("add")!.GetChildren("participant").Single();
+        Assert.AreEqual("100000000000002@lid", addPart.GetAttr("jid"));
+        Assert.AreEqual("15550002222@s.whatsapp.net", addPart.GetAttr("phone_number"));
+        CollectionAssert.AreEqual(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }, ((NodeContent.BytesContent)addPart.GetChild("privacy")!.Content!).Bytes);
 
         // V4 add_request parse on participant add 403
         Node addResp = new("iq", null, new[]
@@ -308,5 +316,75 @@ public sealed class GroupManagementProtocolTests
         Assert.AreEqual("all_member_share", parsed.Actions[3].ModeValue);
         Assert.AreEqual(true, parsed.Actions[4].ToggleValue);
         Assert.AreEqual(addedLid, parsed.Actions[5].ParticipantJids[0]);
+    }
+
+    [TestMethod]
+    public void GroupHistoryCodec_StatusClockAndValidation_MatchCanonical()
+    {
+        Jid groupJid = Jid.Parse("120363000000000123@g.us");
+        long now = 1_700_005_000L;
+        var limits = new GroupHistoryLimits(10, 3600);
+
+        var msgs = new[]
+        {
+            // Incoming Pending (ACK.CLOCK) -> eligible
+            new WebMessageInfo
+            {
+                Key = new MessageKey { RemoteJid = groupJid.ToString(), Id = "IN_PENDING", FromMe = false },
+                Message = new Message { Conversation = "incoming pending" },
+                MessageTimestamp = (ulong)(now - 10),
+                Status = WebMessageInfo.Types.Status.Pending
+            },
+            // Outgoing Pending (FromMe + ACK.CLOCK) -> excluded
+            new WebMessageInfo
+            {
+                Key = new MessageKey { RemoteJid = groupJid.ToString(), Id = "OUT_PENDING", FromMe = true },
+                Message = new Message { Conversation = "outgoing pending" },
+                MessageTimestamp = (ulong)(now - 5),
+                Status = WebMessageInfo.Types.Status.Pending
+            },
+            // Error (< ACK.CLOCK) -> excluded
+            new WebMessageInfo
+            {
+                Key = new MessageKey { RemoteJid = groupJid.ToString(), Id = "ERR", FromMe = false },
+                Message = new Message { Conversation = "error msg" },
+                MessageTimestamp = (ulong)(now - 2),
+                Status = WebMessageInfo.Types.Status.Error
+            }
+        };
+
+        var (selected, _) = GroupHistoryCodec.SelectEligibleMessages(groupJid, msgs, now, limits);
+        Assert.AreEqual(1, selected.Count);
+        Assert.AreEqual("IN_PENDING", selected[0].Key.Id);
+
+        Assert.ThrowsException<ArgumentException>(() => GroupHistoryCodec.BuildBundleMessage(
+            "/v/hist.enc", new byte[16], new byte[32], new byte[32], now,
+            new Message.Types.MessageHistoryMetadata { MessageCount = 1, OldestMessageTimestampInWindow = now - 10 }));
+
+        var validMeta = new Message.Types.MessageHistoryMetadata
+        {
+            MessageCount = 1,
+            OldestMessageTimestampInWindow = now - 10
+        };
+        validMeta.HistoryReceivers.Add("100000000000002@lid");
+
+        var validBundle = GroupHistoryCodec.BuildBundleMessage(
+            "/v/hist.enc", new byte[32], new byte[32], new byte[32], now, validMeta);
+        Assert.IsTrue(GroupHistoryCodec.TryValidateBundle(validBundle.MessageHistoryBundle, out string? err));
+        Assert.IsNull(err);
+
+        var validNotice = GroupHistoryCodec.BuildNoticeMessage(validMeta);
+        Assert.IsTrue(GroupHistoryCodec.TryValidateNotice(validNotice.MessageHistoryNotice, out err));
+        Assert.IsNull(err);
+
+        var badMime = validBundle.MessageHistoryBundle.Clone();
+        badMime.Mimetype = "text/plain";
+        Assert.IsFalse(GroupHistoryCodec.TryValidateBundle(badMime, out err));
+        Assert.AreEqual("message_history_invalid_mimetype", err);
+
+        var noReceivers = validNotice.MessageHistoryNotice.Clone();
+        noReceivers.MessageHistoryMetadata.HistoryReceivers.Clear();
+        Assert.IsFalse(GroupHistoryCodec.TryValidateNotice(noReceivers, out err));
+        Assert.AreEqual("message_history_invalid_receivers_length", err);
     }
 }

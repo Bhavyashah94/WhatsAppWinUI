@@ -75,50 +75,85 @@ internal sealed class SqliteProtocolStore : IProtocolStore
             return results;
         }, ct));
 
-    public ValueTask<IReadOnlyList<uint>> GetDeviceListAsync(string userJid, CancellationToken ct = default)
+    public async ValueTask<IReadOnlyList<uint>> GetDeviceListAsync(string userJid, CancellationToken ct = default)
+    {
+        DeviceListRecord? record = await GetDeviceListRecordAsync(userJid, ct).ConfigureAwait(false);
+        return record?.DeviceIds ?? Array.Empty<uint>();
+    }
+
+    public ValueTask<DeviceListRecord?> GetDeviceListRecordAsync(string userJid, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(userJid);
-        return new(_runner.RunReadAsync<IReadOnlyList<uint>>(async (conn, token) =>
+        return new(_runner.RunReadAsync<DeviceListRecord?>(async (conn, token) =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                SELECT devices_json
+                SELECT devices_json, raw_id, list_timestamp, valid_indexes_json, current_index, expected_ts, adv_account_type
                 FROM device_list_cache
                 WHERE user_jid = $userJid AND device_id = $deviceId;
                 """;
             cmd.Parameters.AddWithValue("$userJid", userJid);
             cmd.Parameters.AddWithValue("$deviceId", _deviceId);
 
-            object? scalar = await cmd.ExecuteScalarAsync(token).ConfigureAwait(false);
-            if (scalar is not string json || string.IsNullOrWhiteSpace(json))
+            using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+            if (!await reader.ReadAsync(token).ConfigureAwait(false))
             {
-                return Array.Empty<uint>();
+                return null;
             }
 
-            return JsonSerializer.Deserialize<uint[]>(json) ?? Array.Empty<uint>();
+            string json = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+            uint[] deviceIds = string.IsNullOrWhiteSpace(json) ? [] : (JsonSerializer.Deserialize<uint[]>(json) ?? []);
+            uint? rawId = reader.IsDBNull(1) ? null : unchecked((uint)reader.GetInt64(1));
+            long? listTimestamp = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+            string? validJson = reader.IsDBNull(3) ? null : reader.GetString(3);
+            uint[]? validIndexes = string.IsNullOrWhiteSpace(validJson) ? null : JsonSerializer.Deserialize<uint[]>(validJson);
+            uint? currentIndex = reader.IsDBNull(4) ? null : unchecked((uint)reader.GetInt64(4));
+            long? expectedTs = reader.IsDBNull(5) ? null : reader.GetInt64(5);
+            string? advAccountType = reader.IsDBNull(6) ? null : reader.GetString(6);
+
+            return new DeviceListRecord(deviceIds, rawId, listTimestamp, validIndexes, currentIndex, expectedTs, advAccountType);
         }, ct));
     }
 
     public ValueTask SaveDeviceListAsync(string userJid, IReadOnlyList<uint> deviceIds, CancellationToken ct = default)
     {
-        ArgumentException.ThrowIfNullOrEmpty(userJid);
         ArgumentNullException.ThrowIfNull(deviceIds);
+        return SaveDeviceListRecordAsync(userJid, new DeviceListRecord(deviceIds), ct);
+    }
 
-        string json = JsonSerializer.Serialize(deviceIds);
+    public ValueTask SaveDeviceListRecordAsync(string userJid, DeviceListRecord record, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(userJid);
+        ArgumentNullException.ThrowIfNull(record);
+
+        string json = JsonSerializer.Serialize(record.DeviceIds);
+        string? validJson = record.ValidIndexes is null ? null : JsonSerializer.Serialize(record.ValidIndexes);
         return new(_runner.RunWriteTransactionAsync(async (conn, token) =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO device_list_cache (user_jid, device_id, devices_json, updated_at)
-                VALUES ($userJid, $deviceId, $devicesJson, $updatedAt)
+                INSERT INTO device_list_cache (user_jid, device_id, devices_json, updated_at, raw_id, list_timestamp, valid_indexes_json, current_index, expected_ts, adv_account_type)
+                VALUES ($userJid, $deviceId, $devicesJson, $updatedAt, $rawId, $listTimestamp, $validIndexesJson, $currentIndex, $expectedTs, $advAccountType)
                 ON CONFLICT(user_jid, device_id) DO UPDATE SET
                     devices_json = excluded.devices_json,
-                    updated_at = excluded.updated_at;
+                    updated_at = excluded.updated_at,
+                    raw_id = COALESCE(excluded.raw_id, device_list_cache.raw_id),
+                    list_timestamp = COALESCE(excluded.list_timestamp, device_list_cache.list_timestamp),
+                    valid_indexes_json = COALESCE(excluded.valid_indexes_json, device_list_cache.valid_indexes_json),
+                    current_index = COALESCE(excluded.current_index, device_list_cache.current_index),
+                    expected_ts = COALESCE(excluded.expected_ts, device_list_cache.expected_ts),
+                    adv_account_type = COALESCE(excluded.adv_account_type, device_list_cache.adv_account_type);
                 """;
             cmd.Parameters.AddWithValue("$userJid", userJid);
             cmd.Parameters.AddWithValue("$deviceId", _deviceId);
             cmd.Parameters.AddWithValue("$devicesJson", json);
             cmd.Parameters.AddWithValue("$updatedAt", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            cmd.Parameters.AddWithValue("$rawId", record.RawId is uint r ? unchecked((long)r) : DBNull.Value);
+            cmd.Parameters.AddWithValue("$listTimestamp", (object?)record.Timestamp ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$validIndexesJson", (object?)validJson ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$currentIndex", record.CurrentIndex is uint c ? unchecked((long)c) : DBNull.Value);
+            cmd.Parameters.AddWithValue("$expectedTs", (object?)record.ExpectedTs ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$advAccountType", (object?)record.AdvAccountType ?? DBNull.Value);
             await cmd.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }, ct));
     }
@@ -153,7 +188,8 @@ internal sealed class SqliteProtocolStore : IProtocolStore
                 ON CONFLICT(jid, device_id) DO UPDATE SET
                     token = excluded.token,
                     token_timestamp = excluded.token_timestamp,
-                    updated_at = excluded.updated_at;
+                    updated_at = excluded.updated_at
+                WHERE excluded.token_timestamp >= tc_tokens.token_timestamp;
                 """;
             cmd.Parameters.AddWithValue("$jid", jid);
             cmd.Parameters.AddWithValue("$deviceId", _deviceId);
@@ -232,6 +268,8 @@ internal sealed class SqliteProtocolStore : IProtocolStore
         ArgumentNullException.ThrowIfNull(entry);
         ArgumentException.ThrowIfNullOrEmpty(entry.MessageId);
         ArgumentException.ThrowIfNullOrEmpty(entry.ToChatJid);
+        ArgumentException.ThrowIfNullOrEmpty(entry.StanzaType);
+        ArgumentNullException.ThrowIfNull(entry.UnpaddedProtobufBytes);
 
         string allowedJson = JsonSerializer.Serialize(entry.AllowedParticipantUsers);
         int boundedMax = Math.Max(16, maxEntries);

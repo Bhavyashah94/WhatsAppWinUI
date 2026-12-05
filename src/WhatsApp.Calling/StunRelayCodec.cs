@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Security.Cryptography;
 
 namespace WhatsApp.Calling;
@@ -53,6 +54,10 @@ public static class StunRelayCodec
 
     public static byte[] EncodeStunAttr(ushort attrType, ReadOnlySpan<byte> value)
     {
+        if (value.Length > ushort.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(value), "STUN attribute value exceeds 65535 bytes.");
+        }
         int pad = (4 - (value.Length % 4)) % 4;
         byte[] buf = new byte[4 + value.Length + pad];
         BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, 2), attrType);
@@ -82,9 +87,22 @@ public static class StunRelayCodec
         ReadOnlySpan<byte> integrityKey = default,
         bool includeFingerprint = false)
     {
+        if ((msgType & 0xC000) != 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(msgType), "STUN message type must have top 2 bits zero.");
+        }
         if (transactionId12.Length != 12)
         {
             throw new ArgumentException("STUN transaction ID must be 12 bytes.", nameof(transactionId12));
+        }
+        if ((attrs.Length % 4) != 0)
+        {
+            throw new ArgumentException("STUN attributes payload must be 4-byte aligned.", nameof(attrs));
+        }
+        int extraBytes = (!integrityKey.IsEmpty ? 24 : 0) + (includeFingerprint ? 8 : 0);
+        if (attrs.Length + extraBytes > ushort.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(attrs), "STUN message body exceeds 65535 bytes.");
         }
 
         var body = new List<byte>(attrs.Length + 32);
@@ -120,6 +138,7 @@ public static class StunRelayCodec
 
     public static byte[]? EncodeXorRelayEndpoint(string ipv4, ushort port)
     {
+        if (string.IsNullOrEmpty(ipv4)) return null;
         string[] parts = ipv4.Split('.');
         if (parts.Length != 4) return null;
 
@@ -127,7 +146,7 @@ public static class StunRelayCodec
         BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, 2), (ushort)(port ^ StunXorPort));
         for (int i = 0; i < 4; i++)
         {
-            if (!byte.TryParse(parts[i], out byte oct)) return null;
+            if (!byte.TryParse(parts[i], NumberStyles.None, CultureInfo.InvariantCulture, out byte oct)) return null;
             buf[2 + i] = (byte)(oct ^ StunXorAddr[i]);
         }
         return buf;
@@ -357,7 +376,7 @@ public static class StunRelayCodec
 
     public static bool IsWhatsAppPong(ReadOnlySpan<byte> data, ReadOnlySpan<byte> expectedTxId = default)
     {
-        if (!IsStunPacket(data) || GetMessageType(data) != MsgWhatsAppPong || data.Length < 20)
+        if (!IsCompleteStun(data) || GetMessageType(data) != MsgWhatsAppPong)
         {
             return false;
         }
@@ -366,19 +385,20 @@ public static class StunRelayCodec
 
     public static IReadOnlyList<StunAttribute> ParseStunAttributes(ReadOnlySpan<byte> data)
     {
-        if (!IsStunPacket(data) || data.Length < 20)
+        if (!IsCompleteStun(data))
         {
             return Array.Empty<StunAttribute>();
         }
 
+        int bodyEnd = 20 + BinaryPrimitives.ReadUInt16BigEndian(data[2..4]);
         var list = new List<StunAttribute>();
         int off = 20;
-        while (off + 4 <= data.Length)
+        while (off + 4 <= bodyEnd)
         {
             ushort type = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(off, 2));
             ushort len = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(off + 2, 2));
             off += 4;
-            if (off + len > data.Length)
+            if (off + len > bodyEnd)
             {
                 break;
             }

@@ -87,6 +87,11 @@ public sealed class SqliteDeviceStoreTests
 
             await backend.Device.SaveAsync(creds);
             await backend.Signal.SaveIdentityAsync("100000000000202:0@lid", creds.IdentityKey.PublicKey);
+            await backend.History.EnqueuePendingHistorySyncAsync("HS-CLEAR-1", new byte[] { 1, 2, 3 });
+            await backend.History.SaveMessageAsync(new WhatsApp.Protocol.HistorySync.MessageRecord(
+                "MSG-CLEAR-1", "15550101001@s.whatsapp.net", "15550101001@s.whatsapp.net", false, 1700000000, WhatsApp.Protocol.HistorySync.MessageType.Text, "hi"));
+            Assert.AreEqual(1, await backend.History.GetChatCountAsync());
+            Assert.AreEqual(1, await backend.History.GetMessageCountAsync());
 
             DeviceCredentials? reloaded = await backend.Device.LoadAsync();
             Assert.IsNotNull(reloaded);
@@ -108,7 +113,13 @@ public sealed class SqliteDeviceStoreTests
             Assert.IsFalse(afterClear.LidMigrated);
             Assert.IsNull(afterClear.ServerStaticPublic);
             Assert.IsNull(afterClear.EdgeRoutingInfo);
+            Assert.IsFalse(afterClear.IdentityKey.PublicKey.SequenceEqual(creds.IdentityKey.PublicKey));
+            Assert.IsFalse(afterClear.NoiseKey.PublicKey.SequenceEqual(creds.NoiseKey.PublicKey));
+            Assert.IsFalse(afterClear.AdvSecretKey.SequenceEqual(creds.AdvSecretKey));
             Assert.IsNull(await backend.Signal.GetIdentityAsync("100000000000202:0@lid"));
+            Assert.AreEqual(0, (await backend.History.GetPendingHistorySyncRecordsAsync()).Count);
+            Assert.AreEqual(0, await backend.History.GetChatCountAsync());
+            Assert.AreEqual(0, await backend.History.GetMessageCountAsync());
         }
         finally
         {

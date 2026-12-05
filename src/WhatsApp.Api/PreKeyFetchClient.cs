@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using WhatsApp.Protocol.Abstractions;
 using WhatsApp.Protocol.Binary;
 using WhatsApp.Protocol.Binary.Stanzas;
@@ -84,31 +85,39 @@ public sealed class PreKeyFetchClient
             var accountIdentities = await LoadExpectedAccountIdentitiesAsync(batch, ct).ConfigureAwait(false);
             string iqId = _iqClient.NextRequestId();
             Node iq = PreKeyIq.BuildFetchPreKeys(iqId, batch, reason);
-            Node response = await _iqClient.SendIqAsync(iq, IqClient.DefaultTimeout, ct).ConfigureAwait(false);
+            Node response;
+            try
+            {
+                response = await _iqClient.SendIqAsync(iq, IqClient.DefaultTimeout, ct).ConfigureAwait(false);
+            }
+            catch (IqException ex) when (ex.ErrorCode == 406 && Array.TrueForAll(batch, static d => d.Device != 0))
+            {
+                await RecordRejectedDevicesAsync(
+                    batch.Select(static d => new RejectedPreKeyDevice(d, 406)),
+                    rejectedAll,
+                    ct).ConfigureAwait(false);
+                continue;
+            }
 
             PreKeyFetchOutcome outcome = PreKeyIq.ParsePreKeysResponse(response, accountIdentities);
 
-            foreach (var (devJid, bundle) in outcome.Bundles)
+            // Process primary devices (device 0) before companions, isolating per-device crypto failures.
+            foreach (var (devJid, bundle) in outcome.Bundles.OrderBy(static kv => kv.Key.Device == 0 ? 0 : 1))
             {
-                SignalSession established = await EstablishFromBundleAsync(devJid, bundle, ct).ConfigureAwait(false);
-                sessions[devJid] = established;
+                try
+                {
+                    SignalSession established = await EstablishFromBundleAsync(devJid, bundle, ct).ConfigureAwait(false);
+                    sessions[devJid] = established;
+                }
+                catch (CryptographicException)
+                {
+                    // Matches WAWebProcessKeyBundle: one invalid bundle must not abort other devices in the batch.
+                }
             }
 
             if (outcome.RejectedDevices.Count > 0)
             {
-                var invalidatedUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (RejectedPreKeyDevice rej in outcome.RejectedDevices)
-                {
-                    rejectedAll.Add(rej);
-                    if (rej.Code == 406)
-                    {
-                        string userBare = rej.DeviceJid.ToNonAdString();
-                        if (invalidatedUsers.Add(userBare))
-                        {
-                            await _backend.Protocol.DeleteDeviceListAsync(userBare, ct).ConfigureAwait(false);
-                        }
-                    }
-                }
+                await RecordRejectedDevicesAsync(outcome.RejectedDevices, rejectedAll, ct).ConfigureAwait(false);
             }
         }
 
@@ -165,5 +174,25 @@ public sealed class PreKeyFetchClient
         }
 
         return map;
+    }
+
+    private async Task RecordRejectedDevicesAsync(
+        IEnumerable<RejectedPreKeyDevice> rejectedDevices,
+        List<RejectedPreKeyDevice> rejectedAll,
+        CancellationToken ct)
+    {
+        var invalidatedUsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (RejectedPreKeyDevice rej in rejectedDevices)
+        {
+            rejectedAll.Add(rej);
+            if (rej.Code == 406)
+            {
+                string userBare = rej.DeviceJid.ToNonAdString();
+                if (invalidatedUsers.Add(userBare))
+                {
+                    await _backend.Protocol.DeleteDeviceListAsync(userBare, ct).ConfigureAwait(false);
+                }
+            }
+        }
     }
 }

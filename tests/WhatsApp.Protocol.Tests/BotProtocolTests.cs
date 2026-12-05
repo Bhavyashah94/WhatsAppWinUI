@@ -180,8 +180,12 @@ public sealed class BotProtocolTests
 
         Message welcome = RichMessageBuilders.BuildBotRequestWelcomeMessage(
             Message.Types.RequestWelcomeMessageMetadata.Types.WelcomeTrigger.ChatOpen,
-            Message.Types.RequestWelcomeMessageMetadata.Types.LocalChatState.Empty);
+            Message.Types.RequestWelcomeMessageMetadata.Types.LocalChatState.Empty,
+            botDeepLinkToken: "dl-token-123");
         Assert.IsTrue(MessageStanzas.ShouldHideDecryptFail(welcome));
+        Assert.AreEqual(
+            "dl-token-123",
+            welcome.ProtocolMessage.RequestWelcomeMessageMetadata.BotAgentMetadata.DeepLinkMetadata.Token);
 
         Node incomingStanza = new("message", new Dictionary<string, NodeValue>
         {
@@ -214,5 +218,68 @@ public sealed class BotProtocolTests
         Assert.AreEqual("BOT-ROOT-1", parsed.BotInfo?.EditTargetId);
         Assert.AreEqual("1", parsed.BotInfo?.BizBotType);
         Assert.AreEqual("msmsg", parsed.EncPayloads[0].EncType);
+    }
+
+    [TestMethod]
+    public void BotStanzas_ExtractRichResponse_ParsesUnifiedResponseSections()
+    {
+        var rich = new AIRichResponseMessage
+        {
+            UnifiedResponse = new AIRichResponseUnifiedResponse
+            {
+                Data = ByteString.CopyFromUtf8("""{"response_id":"resp-1","sections":[{"view_model":{"primitive":{"text":"Line one"}}},{"view_model":{"primitive":{"text":"Line two"}}}]}""")
+            }
+        };
+
+        ParsedBotRichResponse parsed = BotStanzas.ExtractRichResponse(rich);
+        Assert.AreEqual("Line one\nLine two", parsed.SummaryText);
+    }
+
+    [TestMethod]
+    public void BotStanzas_CanonicalFixes_EditFull_StringCrlNextUpdate_DynamicModeType_AndUnifiedPrimitives()
+    {
+        Assert.AreEqual(BotEditType.Full, BotStanzas.ParseBotEditType("full"));
+
+        string crlStringNextUpdateJson = """
+            {"data":{"xwa2_fetch_feature_pki_crl":{"crl":"PEM","next_update":"1710099999"}}}
+            """;
+        BotCertificateRevocationList? crl = BotStanzas.ParseBotCrlResponse(crlStringNextUpdateJson);
+        Assert.IsNotNull(crl);
+        Assert.AreEqual(1710099999L, crl.NextUpdateSeconds);
+
+        string modesJson = """
+            {"data":{"xfb_meta_ai_modes":[{"mode_id":"fast","type":"FAST","title":"Fast","subtitle":"Quick","is_experimental":false}]}}
+            """;
+        var modes = BotStanzas.ParseDynamicAiModesResponse(modesJson);
+        Assert.AreEqual("FAST", modes[0].Type);
+
+        Node v3Resp = new("iq", new Dictionary<string, NodeValue> { ["id"] = "iq-3", ["type"] = "result" }, new[]
+        {
+            new Node("bot", new Dictionary<string, NodeValue> { ["v"] = "3", ["bhash"] = "h1" }, new[]
+            {
+                new Node("section", new Dictionary<string, NodeValue> { ["name"] = "Discover", ["type"] = "all", ["display_type"] = "hscroll_icebreakers" })
+            })
+        });
+        BotList v3List = BotStanzas.ParseGetBotListResponse(v3Resp);
+        Assert.AreEqual(BotSectionDisplayType.HScrollIcebreakers, v3List.Sections[0].DisplayType);
+
+        var rich = new AIRichResponseMessage
+        {
+            UnifiedResponse = new AIRichResponseUnifiedResponse
+            {
+                Data = ByteString.CopyFromUtf8("""
+                    {
+                      "sections": [
+                        {"view_model": {"__typename": "GenAISingleLayoutViewModel", "primitive": {"__typename": "GenAIMarkdownTextUXPrimitive", "text": "Hello {{bold}}world{{/bold}}"}}},
+                        {"view_model": {"__typename": "GenAISingleLayoutViewModel", "primitive": {"__typename": "GenAICodeUXPrimitive", "code_blocks": [{"content": "var x = 1;"}]}}},
+                        {"view_model": {"__typename": "GenAISingleLayoutViewModel", "primitive": {"__typename": "GenATableUXPrimitive", "rows": [{"cells": ["A", "B"]}]}}},
+                        {"view_model": {"__typename": "GenAIGridLayoutViewModel", "primitives": [{"__typename": "GenAILatexUXPrimitive", "item": {"latex_expression": "x^2"}}, {"__typename": "GenAIBotProgressStatusPrimitive", "title": "Done"}]}}
+                      ]
+                    }
+                    """)
+            }
+        };
+        ParsedBotRichResponse parsed = BotStanzas.ExtractRichResponse(rich);
+        Assert.AreEqual("Hello world\nvar x = 1;\nA | B\nx^2\nDone", parsed.SummaryText);
     }
 }

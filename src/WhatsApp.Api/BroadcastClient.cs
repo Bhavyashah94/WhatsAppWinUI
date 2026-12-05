@@ -60,6 +60,7 @@ public sealed class BroadcastClient
         string text,
         IReadOnlyList<Jid> recipients,
         string? messageId = null,
+        bool awaitServerAck = false,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(text);
@@ -68,6 +69,7 @@ public sealed class BroadcastClient
             new Message { ExtendedTextMessage = new Message.Types.ExtendedTextMessage { Text = text } },
             recipients,
             messageId,
+            awaitServerAck,
             ct);
     }
 
@@ -76,6 +78,7 @@ public sealed class BroadcastClient
         Message message,
         IReadOnlyList<Jid> recipients,
         string? messageId = null,
+        bool awaitServerAck = false,
         CancellationToken ct = default)
     {
         if (!BroadcastIqs.IsUserBroadcastJid(broadcastListJid))
@@ -96,75 +99,138 @@ public sealed class BroadcastClient
         string msgId = string.IsNullOrWhiteSpace(messageId) ? _messageSender.NextMessageId() : messageId;
         string listStr = broadcastListJid.ToNonAdString();
 
-        var resolvedUsers = new List<Jid>(recipients.Count + 1);
+        Jid ownBare = ownLid.ToNonAd();
+        ushort ownDevId = _credentials.Lid?.Device is > 0 ? _credentials.Lid.Value.Device : (_credentials.Pn?.Device ?? 0);
+        Jid ownFull = ownBare with { Device = ownDevId };
+        string ownAddr = ownFull.ToProtocolAddress();
+        string ownFullStr = ownFull.ToString();
+
+        var recipientUsers = new List<Jid>(recipients.Count);
+        var recipientPnMap = new Dictionary<string, Jid>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (Jid raw in recipients)
         {
             Jid bare = raw.ToNonAd();
-            if (bare.IsPn() && _lidPnCache.TryGetLid(bare.ToString(), out string? cachedLid) && !string.IsNullOrEmpty(cachedLid) && Jid.TryParse(cachedLid, out Jid parsedLid))
+            Jid? resolvedPn = null;
+            if (bare.IsPn())
             {
-                bare = parsedLid.ToNonAd();
+                resolvedPn = bare;
+                if (_lidPnCache.TryGetLid(bare.ToString(), out string? cachedLid) && !string.IsNullOrEmpty(cachedLid) && Jid.TryParse(cachedLid, out Jid parsedLid))
+                {
+                    bare = parsedLid.ToNonAd();
+                }
+            }
+            else if (bare.IsLid() && _lidPnCache.TryGetPn(bare.ToString(), out string? cachedPn) && !string.IsNullOrEmpty(cachedPn) && Jid.TryParse(cachedPn, out Jid parsedPn))
+            {
+                resolvedPn = parsedPn.ToNonAd();
+            }
+
+            if (string.Equals(bare.User, ownBare.User, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
             }
             if (seen.Add(bare.User))
             {
-                resolvedUsers.Add(bare);
+                recipientUsers.Add(bare);
+                if (bare.IsLid() && resolvedPn is Jid pn)
+                {
+                    recipientPnMap[bare.ToString()] = pn;
+                }
             }
         }
-        Jid ownBare = ownLid.ToNonAd();
-        if (seen.Add(ownBare.User))
+        if (recipientUsers.Count == 0)
         {
-            resolvedUsers.Add(ownBare);
+            throw new ArgumentException("Broadcast send requires at least one non-self recipient.", nameof(recipients));
         }
 
-        ushort ownDevId = _credentials.Lid?.Device is > 0 ? _credentials.Lid.Value.Device : (_credentials.Pn?.Device ?? 0);
-        Jid ownFull = ownBare with { Device = ownDevId };
-        string ownAddr = ownFull.ToProtocolAddress();
+        var usyncUsers = new List<Jid>(recipientUsers.Count + 1);
+        usyncUsers.AddRange(recipientUsers);
+        usyncUsers.Add(ownBare);
 
         IReadOnlyDictionary<string, ResolvedDeviceList> deviceLists =
-            await _usync.GetDeviceListsAsync(resolvedUsers, UsyncContext.Message, allowCachedOnly: true, ct).ConfigureAwait(false);
+            await _usync.GetDeviceListsAsync(usyncUsers, UsyncContext.Message, allowCachedOnly: true, ct).ConfigureAwait(false);
 
         var allDevices = new List<Jid>();
-        foreach (Jid user in resolvedUsers)
+        foreach (Jid user in usyncUsers)
         {
+            bool isSelf = string.Equals(user.User, ownBare.User, StringComparison.OrdinalIgnoreCase);
             if (deviceLists.TryGetValue(user.ToString(), out ResolvedDeviceList? list))
             {
                 foreach (uint devId in list.DeviceIds)
                 {
-                    allDevices.Add(user with { Device = (ushort)devId });
+                    if (devId == 99) continue; // Exclude hosted devices from broadcast fanout
+                    Jid devJid = user with { Device = (ushort)devId };
+                    if (!string.Equals(devJid.ToString(), ownFullStr, StringComparison.OrdinalIgnoreCase))
+                    {
+                        allDevices.Add(devJid);
+                    }
                 }
             }
-            else
+            else if (!isSelf)
             {
                 allDevices.Add(user);
             }
         }
 
-        byte[]? skBytes = await _backend.Signal.GetSenderKeyAsync(listStr, ownAddr, ct).ConfigureAwait(false);
-        SenderKeyRecord senderRecord = skBytes is { Length: > 0 }
-            ? SignalStateCodec.DeserializeSenderKeyRecord(skBytes)
-            : new SenderKeyRecord();
+        var phashDevices = new List<Jid>(allDevices.Count + 1);
+        phashDevices.AddRange(allDevices);
+        phashDevices.Add(ownFull);
+        string stanzaPhash = MessageFraming.ComputeParticipantListHash(phashDevices);
+        string dsmPhash = MessageFraming.ComputeParticipantListHash(recipientUsers);
+
+        IReadOnlySet<string> distributed = await _backend.Signal.GetSenderKeyDistributedDevicesAsync(listStr, ct).ConfigureAwait(false);
+        int hitCount = allDevices.Count(d => distributed.Contains(d.ToString()));
+        bool rotateKey = distributed.Count > 0 && hitCount < distributed.Count;
+
+        SenderKeyRecord senderRecord;
+        if (rotateKey)
+        {
+            await _backend.Signal.DeleteSenderKeyAsync(listStr, ownAddr, ct).ConfigureAwait(false);
+            await _backend.Signal.ClearSenderKeyDistributedAsync(listStr, null, ct).ConfigureAwait(false);
+            senderRecord = new SenderKeyRecord();
+        }
+        else
+        {
+            byte[]? skBytes = await _backend.Signal.GetSenderKeyAsync(listStr, ownAddr, ct).ConfigureAwait(false);
+            senderRecord = skBytes is { Length: > 0 }
+                ? SignalStateCodec.DeserializeSenderKeyRecord(skBytes)
+                : new SenderKeyRecord();
+        }
 
         byte[] skdmBytes = SenderKeyCipher.CreateDistribution(senderRecord);
-        IReadOnlySet<string> distributed = await _backend.Signal.GetSenderKeyDistributedDevicesAsync(listStr, ct).ConfigureAwait(false);
 
-        string ownFullStr = ownFull.ToString();
-        Jid[] needSkdm = allDevices
-            .Where(d => !string.Equals(d.ToString(), ownFullStr, StringComparison.OrdinalIgnoreCase) && !distributed.Contains(d.ToString()))
-            .ToArray();
+        var needSkdm = new List<Jid>();
+        var ownCompanionExisting = new List<Jid>();
+        foreach (Jid dev in allDevices)
+        {
+            if (rotateKey || !distributed.Contains(dev.ToString()))
+            {
+                needSkdm.Add(dev);
+            }
+            else if (string.Equals(dev.User, ownBare.User, StringComparison.OrdinalIgnoreCase))
+            {
+                ownCompanionExisting.Add(dev);
+            }
+        }
 
-        var skdmTargets = new List<(Jid DeviceJid, string EncType, byte[] SkdmCiphertext)>(needSkdm.Length);
-        var newlyDistributed = new List<string>(needSkdm.Length);
+        var skdmTargets = new List<(Jid DeviceJid, string EncType, byte[] SkdmCiphertext)>(needSkdm.Count + ownCompanionExisting.Count);
+        var newlyDistributed = new List<string>(needSkdm.Count);
         bool anyPkmsg = false;
 
-        if (needSkdm.Length > 0)
+        if (needSkdm.Count > 0 || ownCompanionExisting.Count > 0)
         {
-            SessionEnsureResult ensured = await _preKeyFetcher.EnsureSessionsAsync(needSkdm, reason: null, ct).ConfigureAwait(false);
+            var ensureTargets = new List<Jid>(needSkdm.Count + ownCompanionExisting.Count);
+            ensureTargets.AddRange(needSkdm);
+            ensureTargets.AddRange(ownCompanionExisting);
+
+            SessionEnsureResult ensured = await _preKeyFetcher.EnsureSessionsAsync(ensureTargets, reason: null, ct).ConfigureAwait(false);
             var rejected = ensured.RejectedDevices
                 .Where(r => r.Code == 406)
                 .Select(r => r.DeviceJid.ToProtocolAddress())
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             byte[] paddedSkdm = MessageFraming.EncodeAndPadSkdmWrapper(listStr, skdmBytes);
+            byte[]? paddedCompanionSkdm = null;
 
             foreach (Jid targetDev in needSkdm)
             {
@@ -173,11 +239,55 @@ public sealed class BroadcastClient
                     continue;
                 }
 
-                SignalEncryptedPayload enc = SignalCipher.Encrypt(session, paddedSkdm, _credentials.IdentityKey, _credentials.RegistrationId);
+                byte[] payloadToEncrypt;
+                if (string.Equals(targetDev.User, ownBare.User, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (paddedCompanionSkdm is null)
+                    {
+                        var rawSkdm = new Message
+                        {
+                            SenderKeyDistributionMessage = new Message.Types.SenderKeyDistributionMessage
+                            {
+                                GroupId = listStr,
+                                AxolotlSenderKeyDistributionMessage = ByteString.CopyFrom(skdmBytes)
+                            }
+                        };
+                        Message dsmSkdm = MessageFraming.WrapDeviceSentMessage(rawSkdm, listStr);
+                        dsmSkdm.DeviceSentMessage.Phash = dsmPhash;
+                        paddedCompanionSkdm = MessageFraming.EncodeAndPadMessage(dsmSkdm);
+                    }
+                    payloadToEncrypt = paddedCompanionSkdm;
+                }
+                else
+                {
+                    payloadToEncrypt = paddedSkdm;
+                }
+
+                SignalEncryptedPayload enc = SignalCipher.Encrypt(session, payloadToEncrypt, _credentials.IdentityKey, _credentials.RegistrationId);
                 await _backend.Signal.SaveSessionAsync(targetDev.ToProtocolAddress(), session, ct).ConfigureAwait(false);
                 if (enc.Type == SignalCiphertextType.PreKeyMessage) anyPkmsg = true;
                 skdmTargets.Add((targetDev, enc.WireType, enc.Bytes));
                 newlyDistributed.Add(targetDev.ToString());
+            }
+
+            if (ownCompanionExisting.Count > 0)
+            {
+                Message dsmMsg = MessageFraming.WrapDeviceSentMessage(message, listStr);
+                dsmMsg.DeviceSentMessage.Phash = dsmPhash;
+                byte[] paddedDsmMsg = MessageFraming.EncodeAndPadMessage(dsmMsg);
+
+                foreach (Jid companionDev in ownCompanionExisting)
+                {
+                    if (rejected.Contains(companionDev.ToProtocolAddress()) || !ensured.Sessions.TryGetValue(companionDev, out SignalSession? session))
+                    {
+                        continue;
+                    }
+
+                    SignalEncryptedPayload enc = SignalCipher.Encrypt(session, paddedDsmMsg, _credentials.IdentityKey, _credentials.RegistrationId);
+                    await _backend.Signal.SaveSessionAsync(companionDev.ToProtocolAddress(), session, ct).ConfigureAwait(false);
+                    if (enc.Type == SignalCiphertextType.PreKeyMessage) anyPkmsg = true;
+                    skdmTargets.Add((companionDev, enc.WireType, enc.Bytes));
+                }
             }
         }
 
@@ -188,14 +298,16 @@ public sealed class BroadcastClient
         Node stanza = BroadcastIqs.BuildBroadcastMessageStanza(
             msgId,
             broadcastListJid.ToNonAd(),
-            resolvedUsers,
+            recipientUsers,
             message,
             skmsgCiphertext,
             skdmTargets,
             addressingMode: "lid",
-            deviceIdentityBytes: anyPkmsg ? _credentials.AccountIdentityBytes : null);
+            deviceIdentityBytes: anyPkmsg ? _credentials.AccountIdentityBytes : null,
+            phash: stanzaPhash,
+            peerRecipientPns: recipientPnMap);
 
-        var allowed = resolvedUsers.Select(u => u.ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var allowed = usyncUsers.Select(u => u.ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
         await _retryCoordinator.CacheSentMessageAsync(new CachedSentMessage(
             msgId,
             broadcastListJid.ToNonAd(),
@@ -206,13 +318,18 @@ public sealed class BroadcastClient
             "lid",
             allowed), ct).ConfigureAwait(false);
 
-        await _socket.SendNodeAsync(stanza, ct).ConfigureAwait(false);
+        var (ackReceived, errCode, errText) = await _messageSender.SendWithOptionalAckWaitAsync(stanza, msgId, awaitServerAck, ct)
+            .ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(errCode))
+        {
+            throw new InvalidOperationException($"Broadcast send failed for '{msgId}': error={errCode} ({errText ?? "unknown"})");
+        }
 
         if (newlyDistributed.Count > 0)
         {
             await _backend.Signal.MarkSenderKeyDistributedAsync(listStr, newlyDistributed, ct).ConfigureAwait(false);
         }
 
-        return new SendMessageResult(msgId, listStr, allDevices.Count, Phash: null);
+        return new SendMessageResult(msgId, listStr, phashDevices.Count, stanzaPhash, ackReceived);
     }
 }

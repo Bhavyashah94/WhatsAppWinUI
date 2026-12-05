@@ -17,8 +17,8 @@ public static class SignalStateCodec
         var proto = new SessionStructure
         {
             SessionVersion = session.Version,
-            LocalIdentityPublic = ByteString.CopyFrom(session.LocalIdentity),
-            RemoteIdentityPublic = ByteString.CopyFrom(session.RemoteIdentity),
+            LocalIdentityPublic = ByteString.CopyFrom(PreKeySignalMessage.TagKey(session.LocalIdentity)),
+            RemoteIdentityPublic = ByteString.CopyFrom(PreKeySignalMessage.TagKey(session.RemoteIdentity)),
             RootKey = ByteString.CopyFrom(session.RootKey),
             PreviousCounter = session.PreviousSendCounter,
             RemoteRegistrationId = session.RemoteRegistrationId,
@@ -27,7 +27,7 @@ public static class SignalStateCodec
 
         if (session.AliceBaseKey is { Length: > 0 } aliceBase)
         {
-            proto.AliceBaseKey = ByteString.CopyFrom(aliceBase);
+            proto.AliceBaseKey = ByteString.CopyFrom(PreKeySignalMessage.TagKey(aliceBase));
         }
 
         if (session.PendingPreKey is { } pending)
@@ -35,7 +35,7 @@ public static class SignalStateCodec
             var pkProto = new SessionStructure.Types.PendingPreKey
             {
                 SignedPreKeyId = unchecked((int)pending.SignedPreKeyId),
-                BaseKey = ByteString.CopyFrom(pending.BaseKey)
+                BaseKey = ByteString.CopyFrom(PreKeySignalMessage.TagKey(pending.BaseKey))
             };
             if (pending.PreKeyId is uint preKeyId)
             {
@@ -48,7 +48,7 @@ public static class SignalStateCodec
         {
             proto.SenderChain = new SessionStructure.Types.Chain
             {
-                SenderRatchetKey = ByteString.CopyFrom(sender.RatchetKeyPair.PublicKey),
+                SenderRatchetKey = ByteString.CopyFrom(PreKeySignalMessage.TagKey(sender.RatchetKeyPair.PublicKey)),
                 SenderRatchetKeyPrivate = ByteString.CopyFrom(sender.RatchetKeyPair.PrivateKey),
                 ChainKey = new SessionStructure.Types.Chain.Types.ChainKey
                 {
@@ -62,7 +62,7 @@ public static class SignalStateCodec
         {
             var chainProto = new SessionStructure.Types.Chain
             {
-                SenderRatchetKey = ByteString.CopyFrom(recv.RatchetPublicKey),
+                SenderRatchetKey = ByteString.CopyFrom(PreKeySignalMessage.TagKey(recv.RatchetPublicKey)),
                 ChainKey = new SessionStructure.Types.Chain.Types.ChainKey
                 {
                     Index = recv.Index,
@@ -130,17 +130,23 @@ public static class SignalStateCodec
         {
             proto = SessionStructure.Parser.ParseFrom(bytes);
         }
+        uint version = proto.HasSessionVersion ? proto.SessionVersion : 3u;
+        if (version < 3u || version > 4u)
+        {
+            throw new InvalidDataException($"Signal: bad session version {version}.");
+        }
+
         var session = new SignalSession
         {
-            Version = (byte)(proto.HasSessionVersion ? proto.SessionVersion : 3),
+            Version = (byte)version,
             LocalRegistrationId = proto.LocalRegistrationId,
             RemoteRegistrationId = proto.RemoteRegistrationId,
-            LocalIdentity = PreKeySignalMessage.StripKeyPrefix(proto.LocalIdentityPublic.ToByteArray()),
-            RemoteIdentity = PreKeySignalMessage.StripKeyPrefix(proto.RemoteIdentityPublic.ToByteArray()),
-            RootKey = proto.RootKey.ToByteArray(),
+            LocalIdentity = StripAndRequirePubKey(proto.LocalIdentityPublic, "localIdentityPublic"),
+            RemoteIdentity = StripAndRequirePubKey(proto.RemoteIdentityPublic, "remoteIdentityPublic"),
+            RootKey = RequireBytes(proto.RootKey, 32, "rootKey"),
             PreviousSendCounter = proto.PreviousCounter,
             AliceBaseKey = proto.HasAliceBaseKey
-                ? PreKeySignalMessage.StripKeyPrefix(proto.AliceBaseKey.ToByteArray())
+                ? StripAndRequirePubKey(proto.AliceBaseKey, "aliceBaseKey")
                 : null
         };
 
@@ -149,29 +155,33 @@ public static class SignalStateCodec
             session.PendingPreKey = new PendingPreKeyInfo(
                 pending.HasPreKeyId ? pending.PreKeyId : null,
                 unchecked((uint)pending.SignedPreKeyId),
-                PreKeySignalMessage.StripKeyPrefix(pending.BaseKey.ToByteArray()));
+                StripAndRequirePubKey(pending.BaseKey, "pendingPreKey.baseKey"));
         }
 
         if (proto.SenderChain is { } sender)
         {
+            var chainKey = sender.ChainKey
+                ?? throw new InvalidDataException("Signal: protobuf is missing senderChain.chainKey.");
             session.SenderChain = new SignalSenderChain
             {
                 RatchetKeyPair = new KeyPair(
-                    sender.SenderRatchetKeyPrivate.ToByteArray(),
-                    PreKeySignalMessage.StripKeyPrefix(sender.SenderRatchetKey.ToByteArray())),
-                ChainKey = sender.ChainKey?.Key.ToByteArray() ?? [],
-                Index = sender.ChainKey?.Index ?? 0
+                    RequireBytes(sender.SenderRatchetKeyPrivate, 32, "senderChain.senderRatchetKeyPrivate"),
+                    StripAndRequirePubKey(sender.SenderRatchetKey, "senderChain.senderRatchetKey")),
+                ChainKey = RequireBytes(chainKey.Key, 32, "senderChain.chainKey.key"),
+                Index = chainKey.Index
             };
         }
 
         foreach (var recvProto in proto.ReceiverChains)
         {
-            byte[] ratchetPub = PreKeySignalMessage.StripKeyPrefix(recvProto.SenderRatchetKey.ToByteArray());
+            var chainKey = recvProto.ChainKey
+                ?? throw new InvalidDataException("Signal: protobuf is missing receiverChains[].chainKey.");
+            byte[] ratchetPub = StripAndRequirePubKey(recvProto.SenderRatchetKey, "receiverChains[].senderRatchetKey");
             session.ReceiverChains.Add(new SignalReceivingChain
             {
                 RatchetPublicKey = ratchetPub,
-                ChainKey = recvProto.ChainKey?.Key.ToByteArray() ?? [],
-                Index = recvProto.ChainKey?.Index ?? 0
+                ChainKey = RequireBytes(chainKey.Key, 32, "receiverChains[].chainKey.key"),
+                Index = chainKey.Index
             });
 
             if (recvProto.MessageKeys.Count > 0)
@@ -179,6 +189,12 @@ public static class SignalStateCodec
                 var skipped = new List<(uint Counter, byte[] Material)>(recvProto.MessageKeys.Count);
                 foreach (var mk in recvProto.MessageKeys)
                 {
+                    if (mk.CipherKey.Length != 32 || mk.MacKey.Length != 32 || mk.Iv.Length != 16)
+                    {
+                        throw new InvalidDataException(
+                            $"Signal: invalid messageKey lengths (cipher={mk.CipherKey.Length}, mac={mk.MacKey.Length}, iv={mk.Iv.Length}).");
+                    }
+
                     byte[] combined80 = new byte[80];
                     mk.CipherKey.Span.CopyTo(combined80);
                     mk.MacKey.Span.CopyTo(combined80.AsSpan(32));
@@ -209,7 +225,7 @@ public static class SignalStateCodec
                 },
                 SenderSigningKey = new SenderKeyStateStructure.Types.SenderSigningKey
                 {
-                    Public = ByteString.CopyFrom(state.SigningPublicKey)
+                    Public = ByteString.CopyFrom(PreKeySignalMessage.TagKey(state.SigningPublicKey))
                 }
             };
 
@@ -240,23 +256,34 @@ public static class SignalStateCodec
 
         foreach (var stateProto in proto.SenderKeyStates)
         {
+            var chainKey = stateProto.SenderChainKey
+                ?? throw new InvalidDataException("Signal: protobuf is missing senderChainKey.");
+            var signingKey = stateProto.SenderSigningKey
+                ?? throw new InvalidDataException("Signal: protobuf is missing senderSigningKey.");
+
             var state = new SenderKeyState
             {
                 Id = stateProto.SenderKeyId,
-                Iteration = stateProto.SenderChainKey?.Iteration ?? 0,
-                ChainKey = stateProto.SenderChainKey?.Seed.ToByteArray() ?? [],
-                SigningPublicKey = PreKeySignalMessage.StripKeyPrefix(
-                    stateProto.SenderSigningKey?.Public.ToByteArray() ?? []),
-                SigningPrivateKey = stateProto.SenderSigningKey is { HasPrivate: true }
-                    ? stateProto.SenderSigningKey.Private.ToByteArray()
+                Iteration = chainKey.Iteration,
+                ChainKey = RequireBytes(chainKey.Seed, 32, "senderChainKey.seed"),
+                SigningPublicKey = StripAndRequirePubKey(signingKey.Public, "senderSigningKey.public"),
+                SigningPrivateKey = signingKey.HasPrivate
+                    ? RequireBytes(signingKey.Private, 32, "senderSigningKey.private")
                     : null
             };
 
             if (stateProto.SenderMessageKeys.Count > 0)
             {
-                var skipped = stateProto.SenderMessageKeys
-                    .Select(mk => (mk.Iteration, mk.Seed.ToByteArray()))
-                    .ToArray();
+                var skipped = new List<(uint, byte[])>(stateProto.SenderMessageKeys.Count);
+                foreach (var mk in stateProto.SenderMessageKeys)
+                {
+                    if (mk.Seed.Length is not (32 or 50))
+                    {
+                        throw new InvalidDataException(
+                            $"Signal: senderMessageKey.seed must be 32 or 50 bytes, got {mk.Seed.Length}.");
+                    }
+                    skipped.Add((mk.Iteration, mk.Seed.ToByteArray()));
+                }
                 state.StoreSkippedSeeds(skipped);
             }
 
@@ -264,5 +291,25 @@ public static class SignalStateCodec
         }
 
         return record;
+    }
+
+    private static byte[] RequireBytes(ByteString bytes, int expectedLength, string fieldName)
+    {
+        if (bytes.Length != expectedLength)
+        {
+            throw new InvalidDataException($"Signal: {fieldName} must be {expectedLength} bytes, got {bytes.Length}.");
+        }
+        return bytes.ToByteArray();
+    }
+
+    private static byte[] StripAndRequirePubKey(ByteString bytes, string fieldName)
+    {
+        byte[] stripped = PreKeySignalMessage.StripKeyPrefix(bytes.ToByteArray());
+        if (stripped.Length != 32)
+        {
+            throw new InvalidDataException(
+                $"Signal: {fieldName} must be a 32-byte public key (or 33-byte 0x05-tagged), got {bytes.Length} bytes.");
+        }
+        return stripped;
     }
 }

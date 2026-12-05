@@ -103,6 +103,7 @@ public sealed class NewsletterClient
             NewsletterStanzas.BuildNewsletterIdVariables(channelJid),
             ct: ct).ConfigureAwait(false);
 
+        EnsureJoinOrLeaveStateAllowed(resp.Data, "xwa2_newsletter_join_v2", $"Failed to join newsletter '{channelJid}'.");
         NewsletterMetadata joined = NewsletterStanzas.ParseSingleNewsletter(resp.Data, "xwa2_newsletter_join_v2")
             ?? throw new InvalidDataException($"Failed to join newsletter '{channelJid}'.");
         await EmitAsync(new NewsletterJoinedEvent(joined, NowUnixSeconds())).ConfigureAwait(false);
@@ -117,7 +118,7 @@ public sealed class NewsletterClient
             NewsletterStanzas.BuildNewsletterIdVariables(channelJid),
             ct: ct).ConfigureAwait(false);
 
-        RequireNonNullField(resp.Data, "xwa2_newsletter_leave_v2", $"Failed to leave newsletter '{channelJid}'.");
+        EnsureJoinOrLeaveStateAllowed(resp.Data, "xwa2_newsletter_leave_v2", $"Failed to leave newsletter '{channelJid}'.");
         await EmitAsync(new NewsletterLeftEvent(channelJid.ToNonAdString(), NowUnixSeconds())).ConfigureAwait(false);
     }
 
@@ -291,10 +292,11 @@ public sealed class NewsletterClient
         EnsureNewsletterJid(channelJid);
         ArgumentNullException.ThrowIfNull(serverIds);
         string[] ids = serverIds.Select(id => id.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
-        await _mexClient.ExecuteAsync(
+        MexExecutionResponse resp = await _mexClient.ExecuteAsync(
             MexStanzas.NewsletterPinMessages,
             NewsletterStanzas.BuildPinMessagesVariables(channelJid, ids),
             ct: ct).ConfigureAwait(false);
+        RequirePinnedMessagesSnapshot(resp.Data, "xwa2_newsletter_pin_messages", "unexpected-null-mex-pin-response");
     }
 
     public async Task UnpinMessagesAsync(Jid channelJid, IReadOnlyList<ulong> serverIds, CancellationToken ct = default)
@@ -302,10 +304,11 @@ public sealed class NewsletterClient
         EnsureNewsletterJid(channelJid);
         ArgumentNullException.ThrowIfNull(serverIds);
         string[] ids = serverIds.Select(id => id.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
-        await _mexClient.ExecuteAsync(
+        MexExecutionResponse resp = await _mexClient.ExecuteAsync(
             MexStanzas.NewsletterUnpinMessages,
             NewsletterStanzas.BuildPinMessagesVariables(channelJid, ids),
             ct: ct).ConfigureAwait(false);
+        RequirePinnedMessagesSnapshot(resp.Data, "xwa2_newsletter_unpin_messages", "unexpected-null-mex-unpin-response");
     }
 
     // ─── Directory & Search ──────────────────────────────────────────────
@@ -582,6 +585,43 @@ public sealed class NewsletterClient
         if (data is not { ValueKind: JsonValueKind.Object } obj
             || !obj.TryGetProperty(fieldName, out JsonElement field)
             || field.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            throw new InvalidDataException(errorMessage);
+        }
+    }
+
+    private static void EnsureJoinOrLeaveStateAllowed(JsonElement? data, string fieldName, string nullErrorMessage)
+    {
+        RequireNonNullField(data, fieldName, nullErrorMessage);
+        JsonElement field = data!.Value.GetProperty(fieldName);
+        if (field.ValueKind == JsonValueKind.Object
+            && field.TryGetProperty("state", out JsonElement state)
+            && state.ValueKind == JsonValueKind.Object
+            && state.TryGetProperty("type", out JsonElement stateType)
+            && stateType.ValueKind == JsonValueKind.String)
+        {
+            string? type = stateType.GetString();
+            if (string.Equals(type, "DELETED", StringComparison.Ordinal)
+                || string.Equals(type, "NON_EXISTING", StringComparison.Ordinal))
+            {
+                throw new MexException(fieldName, "newsletter-deleted-or-non-existing", errorCode: 404);
+            }
+            if (string.Equals(type, "SUSPENDED", StringComparison.Ordinal))
+            {
+                throw new MexException(fieldName, "newsletter-suspended", errorCode: 423);
+            }
+        }
+    }
+
+    private static void RequirePinnedMessagesSnapshot(JsonElement? data, string fieldName, string errorMessage)
+    {
+        if (data is not { ValueKind: JsonValueKind.Object } obj
+            || !obj.TryGetProperty(fieldName, out JsonElement field)
+            || field.ValueKind != JsonValueKind.Object
+            || !field.TryGetProperty("thread_metadata", out JsonElement meta)
+            || meta.ValueKind != JsonValueKind.Object
+            || !meta.TryGetProperty("pinned_messages", out JsonElement pinned)
+            || pinned.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
         {
             throw new InvalidDataException(errorMessage);
         }

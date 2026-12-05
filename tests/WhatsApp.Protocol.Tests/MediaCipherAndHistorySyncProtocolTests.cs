@@ -46,6 +46,40 @@ public sealed class MediaCipherAndHistorySyncProtocolTests
         // Image has no sidecar by default
         MediaUploadEncryptionResult imgRes = MediaCipher.EncryptForUpload(catalogPng, WaMediaType.Image);
         Assert.IsNull(imgRes.StreamingSidecar);
+
+        // Separate MMS encrypted thumbnails match live WAWebMmsClientFormatHashUrl & HKDF info strings
+        foreach ((WaMediaType thumbType, string expectedMmsType, string expectedPath) in new[]
+        {
+            (WaMediaType.ImageThumbnail, "thumbnail-image", "/mms/thumbnail-image"),
+            (WaMediaType.VideoThumbnail, "thumbnail-video", "/mms/thumbnail-video"),
+            (WaMediaType.DocumentThumbnail, "thumbnail-document", "/mms/thumbnail-document"),
+            (WaMediaType.LinkThumbnail, "thumbnail-link", "/mms/thumbnail-link")
+        })
+        {
+            Assert.IsTrue(thumbType.IsEncrypted());
+            Assert.AreEqual(expectedMmsType, thumbType.ToMmsType());
+            Assert.AreEqual(expectedPath, thumbType.GetUploadPath());
+            MediaUploadEncryptionResult thRes = MediaCipher.EncryptForUpload(catalogPng, thumbType);
+            byte[] thPlain = MediaCipher.DecryptBlob(thRes.DataToUpload, thRes.MediaKey32, thumbType, thRes.FileEncSha256, thRes.FileSha256);
+            CollectionAssert.AreEqual(catalogPng, thPlain);
+        }
+
+        // Progressive JPEG (SOF2) extracts scan lengths across multiple SOS markers; baseline SOF0 returns empty
+        byte[] baselineJpg = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9];
+        Assert.AreEqual(0, WhatsApp.Protocol.Abstractions.MediaHeaderInspector.ExtractJpegScanLengths(baselineJpg).Count);
+
+        byte[] progJpg =
+        [
+            0xFF, 0xD8,
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, // SOF2
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0xAA, 0xBB,       // SOS 0 (2B data) -> end at index 27
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x01, 0x05, 0x00, 0x01, 0xCC,             // SOS 1 (1B data) -> end at EOI 40
+            0xFF, 0xD9
+        ];
+        IReadOnlyList<uint> scans = WhatsApp.Protocol.Abstractions.MediaHeaderInspector.ExtractJpegScanLengths(progJpg);
+        Assert.AreEqual(2, scans.Count);
+        Assert.AreEqual(27u, scans[0]);
+        Assert.AreEqual((uint)progJpg.Length, scans[1]);
     }
 
     [TestMethod]

@@ -43,6 +43,7 @@ public sealed class RetryCoordinator
     private readonly LinkedList<(string Id, CachedSentMessage Entry)> _outboundLru = new();
     private readonly ConcurrentDictionary<string, int> _inboundRetryCounts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _outboundRetryCounts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte[]> _retrySessionBaseKeys = new(StringComparer.Ordinal);
 
     public RetryCoordinator(
         NoiseSessionSocket socket,
@@ -216,7 +217,8 @@ public sealed class RetryCoordinator
     public async Task<bool> HandleRetryReceiptAsync(ParsedReceiptStanza receipt, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(receipt);
-        if (!string.Equals(receipt.Type, ReceiptStanza.TypeRetry, StringComparison.Ordinal))
+        if (!string.Equals(receipt.Type, ReceiptStanza.TypeRetry, StringComparison.Ordinal)
+            && !string.Equals(receipt.Type, "enc_rekey_retry", StringComparison.Ordinal))
         {
             return false;
         }
@@ -264,15 +266,36 @@ public sealed class RetryCoordinator
             }
             existingSession = await _preKeyFetcher.EstablishFromBundleAsync(requesterDevice, attachedBundle, ct).ConfigureAwait(false);
         }
-        else if (existingSession is null)
+        else
         {
-            SessionEnsureResult ensured = await _preKeyFetcher.EnsureSessionsAsync([requesterDevice], reason: "retry", ct).ConfigureAwait(false);
-            ensured.Sessions.TryGetValue(requesterDevice, out existingSession);
+            // Canonical WAWebUpdateLocalSignalSession: if retryCount > 2 and the session's base key
+            // has not changed since retryCount == 2, delete the stale session and establish a fresh one.
+            if (existingSession is not null
+                && attempt > RetryAndMediaRetryStanzas.MinRetryCountForKeys
+                && existingSession.AliceBaseKey is { Length: > 0 } currentBaseKey
+                && _retrySessionBaseKeys.TryGetValue(retryKey, out byte[]? savedBaseKey)
+                && currentBaseKey.AsSpan().SequenceEqual(savedBaseKey))
+            {
+                await _backend.Signal.DeleteSessionAsync(requesterAddr, ct).ConfigureAwait(false);
+                existingSession = null;
+            }
+
+            if (existingSession is null)
+            {
+                SessionEnsureResult ensured = await _preKeyFetcher.EnsureSessionsAsync([requesterDevice], reason: "retry", ct).ConfigureAwait(false);
+                ensured.Sessions.TryGetValue(requesterDevice, out existingSession);
+            }
         }
 
         if (existingSession is null)
         {
             return true;
+        }
+
+        if (attempt >= RetryAndMediaRetryStanzas.MinRetryCountForKeys
+            && existingSession.AliceBaseKey is { Length: > 0 } sessionBaseKey)
+        {
+            _retrySessionBaseKeys[retryKey] = (byte[])sessionBaseKey.Clone();
         }
 
         // Prepare plaintext to re-encrypt:
@@ -335,30 +358,26 @@ public sealed class RetryCoordinator
             return MessageFraming.EncodeAndPadMessage(botMsg);
         }
 
-        if (cached.ToChatJid.IsGroup())
+        if (cached.ToChatJid.IsGroup() || cached.ToChatJid.Server == Server.Broadcast)
         {
             string groupBare = cached.ToChatJid.ToNonAdString();
-            string? ownAddr = GetOwnProtocolAddressForChat(cached.ToChatJid);
-            if (ownAddr is not null)
+            byte[]? skBytes = await GetOwnSenderKeyAsync(groupBare, cached.AddressingMode, ct).ConfigureAwait(false);
+            if (skBytes is { Length: > 0 })
             {
-                byte[]? skBytes = await _backend.Signal.GetSenderKeyAsync(groupBare, ownAddr, ct).ConfigureAwait(false);
-                if (skBytes is { Length: > 0 })
+                SenderKeyRecord record = SignalStateCodec.DeserializeSenderKeyRecord(skBytes);
+                byte[] skdmBytes = SenderKeyCipher.CreateDistribution(record);
+                var skdmWrapper = new Whatsapp.Message
                 {
-                    SenderKeyRecord record = SignalStateCodec.DeserializeSenderKeyRecord(skBytes);
-                    byte[] skdmBytes = SenderKeyCipher.CreateDistribution(record);
-                    var skdmWrapper = new Whatsapp.Message
+                    SenderKeyDistributionMessage = new Whatsapp.Message.Types.SenderKeyDistributionMessage
                     {
-                        SenderKeyDistributionMessage = new Whatsapp.Message.Types.SenderKeyDistributionMessage
-                        {
-                            GroupId = groupBare,
-                            AxolotlSenderKeyDistributionMessage = Google.Protobuf.ByteString.CopyFrom(skdmBytes)
-                        }
-                    };
-                    // Merge SKDM inside original message payload so requester receives both SKDM & message in one retry resend
-                    Whatsapp.Message merged = Whatsapp.Message.Parser.ParseFrom(cached.UnpaddedProtobufBytes);
-                    merged.SenderKeyDistributionMessage = skdmWrapper.SenderKeyDistributionMessage;
-                    return MessageFraming.EncodeAndPadMessage(merged);
-                }
+                        GroupId = groupBare,
+                        AxolotlSenderKeyDistributionMessage = Google.Protobuf.ByteString.CopyFrom(skdmBytes)
+                    }
+                };
+                // Merge SKDM inside original message payload so requester receives both SKDM & message in one retry resend
+                Whatsapp.Message merged = Whatsapp.Message.Parser.ParseFrom(cached.UnpaddedProtobufBytes);
+                merged.SenderKeyDistributionMessage = skdmWrapper.SenderKeyDistributionMessage;
+                return MessageFraming.EncodeAndPadMessage(merged);
             }
 
             return MessageFraming.PadMessageV2(cached.UnpaddedProtobufBytes);
@@ -401,13 +420,35 @@ public sealed class RetryCoordinator
         return false;
     }
 
-    private string? GetOwnProtocolAddressForChat(Jid chatJid)
+    private async Task<byte[]?> GetOwnSenderKeyAsync(string groupBare, string? addressingMode, CancellationToken ct)
     {
-        if (_credentials.Lid is Jid lid)
+        ushort ownDeviceId = _credentials.Pn?.Device is > 0 ? _credentials.Pn.Value.Device : _credentials.Lid?.Device ?? 0;
+        bool preferPn = string.Equals(addressingMode, "pn", StringComparison.OrdinalIgnoreCase);
+
+        Jid? primary = preferPn ? _credentials.Pn : _credentials.Lid;
+        Jid? fallback = preferPn ? _credentials.Lid : _credentials.Pn;
+
+        if (primary is Jid p)
         {
-            return lid.ToProtocolAddress();
+            string addr = (p.ToNonAd() with { Device = ownDeviceId }).ToProtocolAddress();
+            byte[]? sk = await _backend.Signal.GetSenderKeyAsync(groupBare, addr, ct).ConfigureAwait(false);
+            if (sk is { Length: > 0 })
+            {
+                return sk;
+            }
         }
-        return _credentials.Pn?.ToProtocolAddress();
+
+        if (fallback is Jid f)
+        {
+            string addr = (f.ToNonAd() with { Device = ownDeviceId }).ToProtocolAddress();
+            byte[]? sk = await _backend.Signal.GetSenderKeyAsync(groupBare, addr, ct).ConfigureAwait(false);
+            if (sk is { Length: > 0 })
+            {
+                return sk;
+            }
+        }
+
+        return null;
     }
 
     private bool IsOwnUser(string user) =>

@@ -484,14 +484,15 @@ public static class GroupCallStanzas
         return CallStanzas.CallWrap(CallServiceJid, requestId, action);
     }
 
-    public static CallLink ParseCallLinkCreateAck(Node ack)
+    public static CallLink ParseCallLinkCreateAck(Node ack, CallLinkMedia defaultMedia = CallLinkMedia.Audio)
     {
         Node child = ValidatedCallAckChild(ack, "link_create");
         string token = child.GetAttr("token")
             ?? throw new InvalidDataException("<link_create> ack missing 'token'.");
-        string mediaRaw = child.GetAttr("media")
-            ?? throw new InvalidDataException("<link_create> ack missing 'media'.");
-        return new CallLink(token, CallLinkMediaExtensions.Parse(mediaRaw));
+        CallLinkMedia media = child.GetAttr("media") is { } mediaRaw
+            ? CallLinkMediaExtensions.Parse(mediaRaw)
+            : defaultMedia;
+        return new CallLink(token, media);
     }
 
     public static CallLinkPreview ParseCallLinkQueryAck(Node ack)
@@ -1065,7 +1066,7 @@ public static class GroupCallStanzas
             throw new InvalidDataException($"Unexpected ack envelope for '{expectedType}'.");
         }
         string? err = ack.GetAttr("error");
-        if (!string.IsNullOrEmpty(err))
+        if (!string.IsNullOrEmpty(err) && !string.Equals(err, "0", StringComparison.Ordinal))
         {
             throw new InvalidDataException($"Call request '{expectedType}' rejected with error {err}.");
         }

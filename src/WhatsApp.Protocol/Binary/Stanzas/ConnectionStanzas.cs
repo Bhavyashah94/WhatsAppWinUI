@@ -104,6 +104,8 @@ public static class DirtyBitsIq
     public const string TypeGroups = "groups";
     public const string TypeSyncdAppState = "syncd_app_state";
     public const string TypeNewsletterMetadata = "newsletter_metadata";
+    public const string TypeOrgs = "orgs";
+    public const string TypeEventMetadata = "event_metadata";
 
     public static Node BuildClean(string iqId, params DirtyBit[] bits)
     {
@@ -117,6 +119,7 @@ public static class DirtyBitsIq
         for (int i = 0; i < bits.Length; i++)
         {
             var bit = bits[i];
+            ArgumentNullException.ThrowIfNull(bit);
             ArgumentException.ThrowIfNullOrWhiteSpace(bit.Type);
 
             var attrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal)

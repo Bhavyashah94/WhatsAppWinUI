@@ -257,6 +257,14 @@ public sealed class InteractiveAndFlowProtocolTests
         respCipher.DoFinal(respAll, rLen);
         string decResp = GalaxyFlowStanzas.DecryptFlowEndpointResponse(Convert.ToBase64String(respAll), aesKey, iv);
         Assert.AreEqual(serverRespJson, decResp);
+        Assert.ThrowsException<ArgumentException>(() => GalaxyFlowStanzas.DecryptFlowEndpointResponse(Convert.ToBase64String(respAll), new byte[8], iv));
+        Assert.ThrowsException<ArgumentException>(() => GalaxyFlowStanzas.DecryptFlowEndpointResponse(Convert.ToBase64String(respAll), aesKey, new byte[8]));
+
+        string flowRespJson = GalaxyFlowStanzas.BuildFlowResponseParamsJson("tok_1", new Dictionary<string, object?> { ["slot"] = "10:00" });
+        using var flowRespDoc = JsonDocument.Parse(flowRespJson);
+        Assert.AreEqual("tok_1", flowRespDoc.RootElement.GetProperty("flow_token").GetString());
+        Assert.AreEqual(1, flowRespDoc.RootElement.GetProperty("flow_message_version").GetInt32());
+        Assert.AreEqual("10:00", flowRespDoc.RootElement.GetProperty("slot").GetString());
 
         // Quoted Location, Quoted Contact, Address, Call Permission builders
         var qKey = new MessageKey { Id = "REQ-1", RemoteJid = "15550001@s.whatsapp.net" };
@@ -264,7 +272,7 @@ public sealed class InteractiveAndFlowProtocolTests
         Message locReply = RichMessageBuilders.BuildLocation(19.076, 72.8777, "Mumbai", contextInfo: ctx);
         Assert.AreEqual("REQ-1", locReply.LocationMessage.ContextInfo.StanzaId);
 
-        Message phoneReply = RichMessageBuilders.BuildContact("Me", RichMessageBuilders.BuildVCard("Me", "+919820000000"), ctx);
+        Message phoneReply = RichMessageBuilders.BuildContact("Me", RichMessageBuilders.BuildVCard("Me", "+15550100000"), ctx);
         Assert.AreEqual("REQ-1", phoneReply.ContactMessage.ContextInfo.StanzaId);
 
         string addrJson = GalaxyFlowStanzas.BuildAddressResponseParamsJson(new Dictionary<string, string?> { ["city"] = "Mumbai" });
@@ -332,5 +340,128 @@ public sealed class InteractiveAndFlowProtocolTests
         Assert.AreEqual("Example Title", lp.ExtendedTextMessage.Title);
         Assert.AreEqual("Preview desc", lp.ExtendedTextMessage.Description);
         Assert.AreEqual(Message.Types.ExtendedTextMessage.Types.PreviewType.Image, lp.ExtendedTextMessage.PreviewType);
+
+        byte[] wave = RichMessageBuilders.NormalizePttWaveform([0, 50, 200]);
+        Assert.AreEqual(64, wave.Length);
+        Assert.AreEqual((byte)100, wave[^1]);
+
+        Message ptt = RichMessageBuilders.BuildAudioMessage(
+            "https://cdn/aud", "/v/aud", "audio/ogg; codecs=opus",
+            [1], [2], new byte[32], 512, 1700000000, 12,
+            ptt: true, streamingSidecar: [9, 8], waveform: [10, 120]);
+        Assert.IsTrue(ptt.AudioMessage.Ptt);
+        Assert.AreEqual(64, ptt.AudioMessage.Waveform.Length);
+        Assert.AreEqual(2, ptt.AudioMessage.StreamingSidecar.Length);
+
+        Message doc = RichMessageBuilders.BuildDocumentMessage(
+            "https://cdn/doc", "/v/doc", "application/pdf", "spec.pdf",
+            [1], [2], new byte[32], 1024, 1700000000,
+            pageCount: 5,
+            jpegThumbnail: [0xFF, 0xD8],
+            thumbnailDirectPath: "/v/thumb-doc",
+            thumbnailSha256: [3],
+            thumbnailEncSha256: [4],
+            thumbnailWidth: 200,
+            thumbnailHeight: 300);
+        Assert.AreEqual("/v/thumb-doc", doc.DocumentMessage.ThumbnailDirectPath);
+        Assert.AreEqual(200u, doc.DocumentMessage.ThumbnailWidth);
+        Assert.AreEqual(5u, doc.DocumentMessage.PageCount);
+    }
+
+    [TestMethod]
+    public void InteractiveMessageParser_NativeFlowButtonsAndTemplateCarouselMediaAndZeroAmount()
+    {
+        // ButtonsMessage with NativeFlowInfo
+        var nfmButtonsMsg = new Message
+        {
+            ButtonsMessage = new Message.Types.ButtonsMessage
+            {
+                ContentText = "Open link",
+                Buttons =
+                {
+                    new Message.Types.ButtonsMessage.Types.Button
+                    {
+                        Type = Message.Types.ButtonsMessage.Types.Button.Types.Type.NativeFlow,
+                        NativeFlowInfo = new Message.Types.ButtonsMessage.Types.Button.Types.NativeFlowInfo
+                        {
+                            Name = "cta_url",
+                            ParamsJson = """{"display_text":"Visit","url":"https://example.com"}"""
+                        }
+                    }
+                }
+            }
+        };
+        InteractiveMessageContent? parsedNfmBtn = InteractiveMessageParser.Parse(nfmButtonsMsg);
+        Assert.AreEqual("cta_url", parsedNfmBtn?.NativeFlowName);
+        Assert.AreEqual("Visit", parsedNfmBtn?.Buttons?[0].DisplayText);
+        Assert.AreEqual("https://example.com", parsedNfmBtn?.Buttons?[0].Url);
+
+        // Zero-amount order
+        var zeroOrderMsg = new Message
+        {
+            InteractiveMessage = new Message.Types.InteractiveMessage
+            {
+                NativeFlowMessage = new Message.Types.InteractiveMessage.Types.NativeFlowMessage
+                {
+                    Buttons =
+                    {
+                        new Message.Types.InteractiveMessage.Types.NativeFlowMessage.Types.NativeFlowButton
+                        {
+                            Name = "review_and_pay",
+                            ButtonParamsJson = """{"currency":"INR","total_amount":{"value":0,"offset":100},"reference_id":"FREE-1"}"""
+                        }
+                    }
+                }
+            }
+        };
+        InteractiveMessageContent? parsedZeroOrder = InteractiveMessageParser.Parse(zeroOrderMsg);
+        Assert.AreEqual(0m, parsedZeroOrder?.Order?.TotalAmount);
+
+        // TemplateMessage.InteractiveMessageTemplate with CarouselMessage header media
+        var tplCarousel = new Message
+        {
+            TemplateMessage = new Message.Types.TemplateMessage
+            {
+                InteractiveMessageTemplate = new Message.Types.InteractiveMessage
+                {
+                    CarouselMessage = new Message.Types.InteractiveMessage.Types.CarouselMessage
+                    {
+                        Cards =
+                        {
+                            new Message.Types.InteractiveMessage
+                            {
+                                Header = new Message.Types.InteractiveMessage.Types.Header
+                                {
+                                    HasMediaAttachment = true,
+                                    ImageMessage = new Message.Types.ImageMessage { DirectPath = "/v/card1" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        Assert.AreEqual("/v/card1", InteractiveMessageParser.ExtractEmbeddedMediaHeader(tplCarousel)?.ImageMessage?.DirectPath);
+
+        // cta_catalog with catalog_product_id fallback
+        var catMsg = new Message
+        {
+            InteractiveMessage = new Message.Types.InteractiveMessage
+            {
+                NativeFlowMessage = new Message.Types.InteractiveMessage.Types.NativeFlowMessage
+                {
+                    Buttons =
+                    {
+                        new Message.Types.InteractiveMessage.Types.NativeFlowMessage.Types.NativeFlowButton
+                        {
+                            Name = "cta_catalog",
+                            ButtonParamsJson = """{"business_phone_number":"919999999999","catalog_product_id":"PROD-9"}"""
+                        }
+                    }
+                }
+            }
+        };
+        InteractiveMessageContent? parsedCat = InteractiveMessageParser.Parse(catMsg);
+        Assert.AreEqual("PROD-9", parsedCat?.Catalog?.ThumbnailProductRetailerId);
     }
 }

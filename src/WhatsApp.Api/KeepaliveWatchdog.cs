@@ -1,3 +1,4 @@
+using System.Globalization;
 using WhatsApp.Protocol.Binary;
 using WhatsApp.Protocol.Binary.Stanzas;
 
@@ -9,6 +10,7 @@ public sealed class KeepaliveOptions
     public TimeSpan IntervalMax { get; init; } = ConnectionHealth.KeepAliveIntervalMax;
     public TimeSpan ResponseDeadline { get; init; } = ConnectionHealth.KeepAliveResponseDeadline;
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+    public Action<long>? OnClockSkewUpdated { get; init; }
 }
 
 /// <summary>
@@ -60,7 +62,8 @@ public sealed class KeepaliveWatchdog : IAsyncDisposable
             ct =>
             {
                 string id = iqClient.NextRequestId();
-                return iqClient.SendIqAsync(PingIq.BuildPing(id), ConnectionHealth.KeepAliveResponseDeadline, ct);
+                TimeSpan responseDeadline = options?.ResponseDeadline ?? ConnectionHealth.KeepAliveResponseDeadline;
+                return iqClient.SendIqAsync(PingIq.BuildPing(id), responseDeadline, ct);
             },
             onReconnectRequestedAsync,
             isConnected,
@@ -152,19 +155,31 @@ public sealed class KeepaliveWatchdog : IAsyncDisposable
     private async Task<KeepaliveProbeOutcome> ProbeAsync(CancellationToken ct)
     {
         RecordDataSent();
+        DateTimeOffset beforeUtc = _options.TimeProvider.GetUtcNow();
+        long beforeTicks = _options.TimeProvider.GetTimestamp();
         try
         {
-            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadlineCts.CancelAfter(_options.ResponseDeadline);
+            using var timeoutCts = new CancellationTokenSource(_options.ResponseDeadline, _options.TimeProvider);
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
             Node response = await _sendPingAsync(deadlineCts.Token).ConfigureAwait(false);
+            long afterTicks = _options.TimeProvider.GetTimestamp();
             if (response.Tag == "iq" && string.Equals(response.GetAttr("type"), "result", StringComparison.Ordinal))
             {
                 RecordDataReceived();
+                if (_options.OnClockSkewUpdated is { } onClockSkewUpdated
+                    && long.TryParse(response.GetAttr("t"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long serverUnixSeconds))
+                {
+                    TimeSpan rtt = _options.TimeProvider.GetElapsedTime(beforeTicks, afterTicks);
+                    double halfRttMs = Math.Round(rtt.TotalMilliseconds / 2.0, MidpointRounding.AwayFromZero);
+                    double clientMidpointSeconds = (beforeUtc.ToUnixTimeMilliseconds() + halfRttMs) / 1000.0;
+                    long skewSeconds = (long)Math.Round(clientMidpointSeconds - serverUnixSeconds, MidpointRounding.AwayFromZero);
+                    onClockSkewUpdated(skewSeconds);
+                }
                 return KeepaliveProbeOutcome.Ok;
             }
             return KeepaliveProbeOutcome.TransientFailure;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || !_isConnected())
         {
             return KeepaliveProbeOutcome.FatalFailure;
         }

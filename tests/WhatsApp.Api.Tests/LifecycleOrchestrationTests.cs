@@ -280,6 +280,116 @@ public sealed class LifecycleOrchestrationTests
     }
 
     [TestMethod]
+    public async Task KeepaliveWatchdog_UsesTimeProviderForDeadlineAndReportsClockSkew()
+    {
+        var time = new DeterministicTimeProvider();
+        var skewReported = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reconnectGen = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int pingCount = 0;
+
+        await using var watchdog = new KeepaliveWatchdog(
+            generation: 7,
+            async ct =>
+            {
+                int call = Interlocked.Increment(ref pingCount);
+                if (call == 1)
+                {
+                    pingStarted.TrySetResult();
+                    time.Advance(TimeSpan.FromMilliseconds(200));
+                    long serverUnix = time.GetUtcNow().ToUnixTimeSeconds() - 42;
+                    return new Node("iq", new Dictionary<string, NodeValue>(StringComparer.Ordinal)
+                    {
+                        ["type"] = "result",
+                        ["t"] = serverUnix.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    });
+                }
+
+                secondPingStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return new Node("iq");
+            },
+            gen =>
+            {
+                reconnectGen.TrySetResult(gen);
+                return Task.CompletedTask;
+            },
+            () => true,
+            new KeepaliveOptions
+            {
+                IntervalMin = TimeSpan.FromSeconds(15),
+                IntervalMax = TimeSpan.FromSeconds(15),
+                ResponseDeadline = TimeSpan.FromSeconds(20),
+                TimeProvider = time,
+                OnClockSkewUpdated = skew => skewReported.TrySetResult(skew)
+            });
+
+        // Allow loop task to schedule initial Task.Delay(15s) on DeterministicTimeProvider.
+        await Task.Delay(50);
+        time.Advance(TimeSpan.FromSeconds(15));
+        await pingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        long observedSkew = await skewReported.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(42L, observedSkew);
+
+        // Next probe starts after 15s and hangs until ResponseDeadline (20s) on TimeProvider.
+        await Task.Delay(50);
+        time.Advance(TimeSpan.FromSeconds(15));
+        await secondPingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Task.Delay(50);
+        time.Advance(TimeSpan.FromSeconds(20));
+
+        // After dead-socket threshold (>20s since unanswered send), next interval triggers reconnect.
+        await Task.Delay(50);
+        time.Advance(TimeSpan.FromSeconds(15));
+
+        long reconnectedGeneration = await reconnectGen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(7L, reconnectedGeneration);
+    }
+
+    [TestMethod]
+    public async Task KeepaliveWatchdog_StopsWithoutReconnectWhenCanceledWhileDisconnected()
+    {
+        var time = new DeterministicTimeProvider();
+        bool connected = true;
+        int reconnectCount = 0;
+        var pingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var watchdog = new KeepaliveWatchdog(
+            generation: 3,
+            ct =>
+            {
+                pingStarted.TrySetResult();
+                connected = false;
+                throw new OperationCanceledException("socket closed");
+            },
+            _ =>
+            {
+                Interlocked.Increment(ref reconnectCount);
+                return Task.CompletedTask;
+            },
+            () => connected,
+            new KeepaliveOptions
+            {
+                IntervalMin = TimeSpan.FromSeconds(15),
+                IntervalMax = TimeSpan.FromSeconds(15),
+                ResponseDeadline = TimeSpan.FromSeconds(20),
+                TimeProvider = time
+            });
+
+        await Task.Delay(50);
+        time.Advance(TimeSpan.FromSeconds(15));
+        await pingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Task.Delay(50);
+        time.Advance(TimeSpan.FromSeconds(30));
+        await Task.Delay(50);
+        Assert.AreEqual(0, Volatile.Read(ref reconnectCount));
+    }
+
+    [TestMethod]
     public async Task OfflineBatchCoordinator_PacesBatchesCompletesAndRespectsBackpressureWatchdog()
     {
         var time = new DeterministicTimeProvider();
@@ -370,6 +480,23 @@ public sealed class LifecycleOrchestrationTests
     }
 
     [TestMethod]
+    public async Task OfflineBatchCoordinator_DoesNotEmitCompletionAfterDispose()
+    {
+        var events = new ConcurrentQueue<WhatsAppEvent>();
+        var coord = new OfflineBatchCoordinator(
+            generation: 1,
+            (_, _) => ValueTask.CompletedTask,
+            e => { events.Enqueue(e); return ValueTask.CompletedTask; });
+
+        await coord.OnOfflinePreviewAsync(new OfflinePreviewInfo(10, 0, 10, 0, 0, 0, 0));
+        await coord.DisposeAsync();
+        await coord.OnOfflineCompletedAsync(10);
+
+        Assert.IsFalse(coord.IsCompleted);
+        Assert.AreEqual(0, events.OfType<OfflineSyncCompletedEvent>().Count());
+    }
+
+    [TestMethod]
     public async Task PreKeyUploader_RespectsThresholdPersistsBeforeWireAndAdvancesNextId()
     {
         await using var backend = new SqliteBackend(":memory:");
@@ -417,6 +544,130 @@ public sealed class LifecycleOrchestrationTests
         Assert.IsTrue(uploadRes.Uploaded);
         Assert.AreEqual(6, uploadRes.UploadedCount);
         Assert.AreEqual(7U, uploadRes.NextPreKeyId);
+    }
+
+    [TestMethod]
+    public async Task PreKeyUploader_WrapsAroundUpperBorderWithoutDuplicateIds()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.InitializeAsync();
+        DeviceCredentials creds = await backend.Device.LoadOrCreateAsync();
+        creds.NextPreKeyId = PreKeyUploader.MaxPreKeyId - 2U; // 16_777_213
+
+        await using var server = new MockSessionServer();
+        await using var router = new StanzaRouter(server.ClientSocket, server.Iq);
+
+        Task<PreKeyUploadResult> uploadTask = PreKeyUploader.EnsureUploadedAsync(
+            server.Iq, backend, creds, force: true, wantedCount: 5);
+
+        Node uploadReq = await server.ReadNextClientNodeAsync();
+        var keyIds = uploadReq.GetChild("list")!.GetChildren("key")
+            .Select(k =>
+            {
+                byte[] bytes = ((NodeContent.BytesContent)k.GetChild("id")!.Content!).Bytes;
+                return ((uint)bytes[0] << 16) | ((uint)bytes[1] << 8) | bytes[2];
+            })
+            .ToArray();
+
+        CollectionAssert.AreEqual(
+            new uint[] { PreKeyUploader.MaxPreKeyId - 2U, PreKeyUploader.MaxPreKeyId - 1U, 1U, 2U, 3U },
+            keyIds);
+
+        server.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = uploadReq.GetAttr("id")!, ["type"] = "result" }));
+        PreKeyUploadResult uploadRes = await uploadTask;
+        Assert.IsTrue(uploadRes.Uploaded);
+        Assert.AreEqual(5, uploadRes.UploadedCount);
+        Assert.AreEqual(4U, uploadRes.NextPreKeyId);
+        Assert.AreEqual(4U, creds.NextPreKeyId);
+    }
+
+    [TestMethod]
+    public async Task PreKeyUploader_DigestKeyValidatesHashAndReuploadsOnlyOn404()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.InitializeAsync();
+        DeviceCredentials creds = await backend.Device.LoadOrCreateAsync();
+
+        var preKeys = PreKeyManager.GeneratePreKeys(1U, 5);
+        await backend.Signal.SavePreKeysAsync(preKeys.Select(pk => (pk.Id, pk.RecordBytes)).ToArray());
+
+        await using var server = new MockSessionServer();
+        await using var router = new StanzaRouter(server.ClientSocket, server.Iq);
+
+        byte[] regBytes = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(regBytes, creds.RegistrationId);
+        byte[] validHash = PreKeyManager.ComputeKeyBundleDigest(
+            creds.IdentityKey.PublicKey,
+            creds.SignedPreKey.PublicKey,
+            creds.SignedPreKeySignature,
+            preKeys.Select(pk => pk.KeyPair.PublicKey));
+
+        Node BuildDigestResponse(string iqId, byte[] hash) =>
+            new("iq", new Dictionary<string, NodeValue> { ["id"] = iqId, ["type"] = "result" },
+                new Node[]
+                {
+                    new("digest", new Node[]
+                    {
+                        new("registration", regBytes),
+                        new("type", new byte[] { PreKeyIq.DjbKeyType }),
+                        new("identity", creds.IdentityKey.PublicKey),
+                        new("skey", new Node[]
+                        {
+                            new("id", StanzaBuilder.EncodeKeyId24(creds.SignedPreKeyId)),
+                            new("value", creds.SignedPreKey.PublicKey),
+                            new("signature", creds.SignedPreKeySignature)
+                        }),
+                        new("list", preKeys.Select(pk => new Node("key", StanzaBuilder.EncodeKeyId24(pk.Id))).ToArray()),
+                        new("hash", hash)
+                    })
+                });
+
+        // 1. Valid digest -> Valid=true, Reuploaded=false
+        Task<PreKeyDigestResult> validTask = PreKeyUploader.DigestKeyAsync(server.Iq, backend, creds, wantedCount: 5);
+        Node digestReq1 = await server.ReadNextClientNodeAsync();
+        Assert.AreEqual("encrypt", digestReq1.GetAttr("xmlns"));
+        Assert.IsNotNull(digestReq1.GetChild("digest"));
+        server.SendServerNode(BuildDigestResponse(digestReq1.GetAttr("id")!, validHash));
+        PreKeyDigestResult validRes = await validTask;
+        Assert.IsTrue(validRes.Valid);
+        Assert.IsFalse(validRes.Reuploaded);
+
+        // 2. Hash mismatch -> Valid=false, Reuploaded=false (no re-upload on mismatch)
+        byte[] badHash = (byte[])validHash.Clone();
+        badHash[0] ^= 0xFF;
+        Task<PreKeyDigestResult> mismatchTask = PreKeyUploader.DigestKeyAsync(server.Iq, backend, creds, wantedCount: 5);
+        Node digestReq2 = await server.ReadNextClientNodeAsync();
+        server.SendServerNode(BuildDigestResponse(digestReq2.GetAttr("id")!, badHash));
+        PreKeyDigestResult mismatchRes = await mismatchTask;
+        Assert.IsFalse(mismatchRes.Valid);
+        Assert.IsFalse(mismatchRes.Reuploaded);
+
+        // 3. 503 error -> Valid=false, Reuploaded=false, ErrorCode=503
+        Task<PreKeyDigestResult> err503Task = PreKeyUploader.DigestKeyAsync(server.Iq, backend, creds, wantedCount: 5);
+        Node digestReq3 = await server.ReadNextClientNodeAsync();
+        server.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = digestReq3.GetAttr("id")!, ["type"] = "error" },
+            new Node[] { new("error", new Dictionary<string, NodeValue> { ["code"] = "503", ["text"] = "service-unavailable" }) }));
+        PreKeyDigestResult err503Res = await err503Task;
+        Assert.IsFalse(err503Res.Valid);
+        Assert.IsFalse(err503Res.Reuploaded);
+        Assert.AreEqual(503, err503Res.ErrorCode);
+
+        // 4. 404 error -> triggers force upload, Valid=false, Reuploaded=true, ErrorCode=404
+        Task<PreKeyDigestResult> err404Task = PreKeyUploader.DigestKeyAsync(server.Iq, backend, creds, wantedCount: 5);
+        Node digestReq4 = await server.ReadNextClientNodeAsync();
+        server.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = digestReq4.GetAttr("id")!, ["type"] = "error" },
+            new Node[] { new("error", new Dictionary<string, NodeValue> { ["code"] = "404", ["text"] = "item-not-found" }) }));
+
+        Node reuploadReq = await server.ReadNextClientNodeAsync();
+        Assert.AreEqual("set", reuploadReq.GetAttr("type"));
+        Assert.AreEqual("encrypt", reuploadReq.GetAttr("xmlns"));
+        Assert.AreEqual(5, reuploadReq.GetChild("list")!.GetChildren("key").Count());
+        server.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = reuploadReq.GetAttr("id")!, ["type"] = "result" }));
+
+        PreKeyDigestResult err404Res = await err404Task;
+        Assert.IsFalse(err404Res.Valid);
+        Assert.IsTrue(err404Res.Reuploaded);
+        Assert.AreEqual(404, err404Res.ErrorCode);
     }
 
     [TestMethod]
@@ -731,6 +982,132 @@ public sealed class LifecycleOrchestrationTests
         var events = new List<WhatsAppEvent>();
         while (orchestrator.Events.TryRead(out var e)) events.Add(e);
         Assert.IsTrue(events.OfType<LoggedOutEvent>().Any(e => e.ReasonCode == 401 && !e.OnConnect));
+    }
+
+    [TestMethod]
+    public async Task ConnectionOrchestrator_Failure409BadUserAgent_EmitsClientOutdatedAndStopsReconnect()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.InitializeAsync();
+        var root = Curve25519.GenerateKeyPair();
+        var serverStatic = Curve25519.GenerateKeyPair();
+        byte[] certChain = BuildSignedCertChain(root, serverStatic.PublicKey);
+
+        var factory = new ScriptedTransportFactory(async (transport, _attempt) =>
+        {
+            _ = _attempt;
+            var serverEph = Curve25519.GenerateKeyPair();
+            byte[] pkt1 = await transport.ReadClientChunkAsync();
+            byte[] helloBytes = ExtractFrameAfterHeader(pkt1, Constants.WaConnHeader);
+            byte[] clientEph = global::Whatsapp.HandshakeMessage.Parser.ParseFrom(helloBytes).ClientHello.Ephemeral.ToByteArray();
+
+            var serverNoise = new NoiseState("Noise_XX_25519_AESGCM_SHA256\0\0\0\0", Constants.WaConnHeader);
+            serverNoise.Authenticate(clientEph);
+            serverNoise.Authenticate(serverEph.PublicKey);
+            serverNoise.MixKey(Curve25519.CalculateSharedSecret(serverEph.PrivateKey, clientEph));
+            byte[] encStatic = serverNoise.Encrypt(serverStatic.PublicKey);
+            serverNoise.MixKey(Curve25519.CalculateSharedSecret(serverStatic.PrivateKey, clientEph));
+            byte[] encCert = serverNoise.Encrypt(certChain);
+            transport.EnqueueServerChunk(Framing.EncodeFrame(HandshakeMessage.EncodeServerHello(serverEph.PublicKey, encStatic, encCert)));
+
+            byte[] pkt2 = await transport.ReadClientChunkAsync();
+            Framing.TryDecodeFrame(pkt2, out byte[] finishBytes, out _);
+            var fin = global::Whatsapp.HandshakeMessage.Parser.ParseFrom(finishBytes).ClientFinish;
+            byte[] clientStatic = serverNoise.Decrypt(fin.Static.ToByteArray());
+            serverNoise.MixKey(Curve25519.CalculateSharedSecret(serverEph.PrivateKey, clientStatic));
+            _ = serverNoise.Decrypt(fin.Payload.ToByteArray());
+
+            NoiseKeys sKeys = serverNoise.Split();
+            using var codec = new NoiseSessionCodec(new NoiseKeys(sKeys.ReadCipher, sKeys.WriteCipher));
+            SendEncryptedNode(transport, codec, new Node("failure", new Dictionary<string, NodeValue>
+            {
+                ["reason"] = "409",
+                ["message"] = "Bad user agent"
+            }));
+        });
+
+        await using var orchestrator = new ConnectionOrchestrator(
+            backend,
+            factory,
+            new ConnectionOrchestratorOptions
+            {
+                InitialReconnectDelay = TimeSpan.FromMilliseconds(10),
+                HandshakeOptions = new NoiseHandshakeOptions
+                {
+                    CertVerifierOverride = (chain, key) => NoiseCertVerifier.VerifyServerCertWithRoot(chain, key, root.PublicKey)
+                }
+            });
+
+        var outcome = await orchestrator.RunSingleSessionAsync(CancellationToken.None);
+        Assert.IsTrue(outcome.StopReconnect);
+        Assert.AreEqual("BadUserAgent", outcome.Reason);
+
+        var events = new List<WhatsAppEvent>();
+        while (orchestrator.Events.TryRead(out var e)) events.Add(e);
+        Assert.IsTrue(events.OfType<ClientOutdatedEvent>().Any(e => e.Message == "Bad user agent"));
+        Assert.IsTrue(events.OfType<DisconnectedEvent>().Any(e => e.Reason == "BadUserAgent" && !e.WillReconnect));
+    }
+
+    [TestMethod]
+    public async Task ConnectionOrchestrator_StreamErrorAck_ClosesSocketForReconnect()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.InitializeAsync();
+        var root = Curve25519.GenerateKeyPair();
+        var serverStatic = Curve25519.GenerateKeyPair();
+        byte[] certChain = BuildSignedCertChain(root, serverStatic.PublicKey);
+
+        var factory = new ScriptedTransportFactory(async (transport, _attempt) =>
+        {
+            _ = _attempt;
+            var serverEph = Curve25519.GenerateKeyPair();
+            byte[] pkt1 = await transport.ReadClientChunkAsync();
+            byte[] helloBytes = ExtractFrameAfterHeader(pkt1, Constants.WaConnHeader);
+            byte[] clientEph = global::Whatsapp.HandshakeMessage.Parser.ParseFrom(helloBytes).ClientHello.Ephemeral.ToByteArray();
+
+            var serverNoise = new NoiseState("Noise_XX_25519_AESGCM_SHA256\0\0\0\0", Constants.WaConnHeader);
+            serverNoise.Authenticate(clientEph);
+            serverNoise.Authenticate(serverEph.PublicKey);
+            serverNoise.MixKey(Curve25519.CalculateSharedSecret(serverEph.PrivateKey, clientEph));
+            byte[] encStatic = serverNoise.Encrypt(serverStatic.PublicKey);
+            serverNoise.MixKey(Curve25519.CalculateSharedSecret(serverStatic.PrivateKey, clientEph));
+            byte[] encCert = serverNoise.Encrypt(certChain);
+            transport.EnqueueServerChunk(Framing.EncodeFrame(HandshakeMessage.EncodeServerHello(serverEph.PublicKey, encStatic, encCert)));
+
+            byte[] pkt2 = await transport.ReadClientChunkAsync();
+            Framing.TryDecodeFrame(pkt2, out byte[] finishBytes, out _);
+            var fin = global::Whatsapp.HandshakeMessage.Parser.ParseFrom(finishBytes).ClientFinish;
+            byte[] clientStatic = serverNoise.Decrypt(fin.Static.ToByteArray());
+            serverNoise.MixKey(Curve25519.CalculateSharedSecret(serverEph.PrivateKey, clientStatic));
+            _ = serverNoise.Decrypt(fin.Payload.ToByteArray());
+
+            NoiseKeys sKeys = serverNoise.Split();
+            using var codec = new NoiseSessionCodec(new NoiseKeys(sKeys.ReadCipher, sKeys.WriteCipher));
+            SendEncryptedNode(transport, codec, new Node("stream:error", new Node[]
+            {
+                new("ack", new Dictionary<string, NodeValue> { ["id"] = "ack-1" })
+            }));
+        });
+
+        await using var orchestrator = new ConnectionOrchestrator(
+            backend,
+            factory,
+            new ConnectionOrchestratorOptions
+            {
+                InitialReconnectDelay = TimeSpan.FromMilliseconds(10),
+                HandshakeOptions = new NoiseHandshakeOptions
+                {
+                    CertVerifierOverride = (chain, key) => NoiseCertVerifier.VerifyServerCertWithRoot(chain, key, root.PublicKey)
+                }
+            });
+
+        var outcome = await orchestrator.RunSingleSessionAsync(CancellationToken.None);
+        Assert.IsFalse(outcome.StopReconnect);
+        Assert.AreEqual("StreamError:Ack", outcome.Reason);
+
+        var events = new List<WhatsAppEvent>();
+        while (orchestrator.Events.TryRead(out var e)) events.Add(e);
+        Assert.IsTrue(events.OfType<StreamErrorEvent>().Any(e => e.Kind == "Ack"));
     }
 
     private static byte[] ExtractFrameAfterHeader(byte[] packet, byte[] header)

@@ -29,6 +29,8 @@ public sealed class SenderKeyDistributionMessage
 
         var msg = new SenderKeyDistributionMessage { Version = version };
         var cis = new CodedInputStream(data, 1, data.Length - 1);
+        bool hasId = false;
+        bool hasIteration = false;
         uint tag;
         while ((tag = cis.ReadTag()) != 0)
         {
@@ -36,9 +38,11 @@ public sealed class SenderKeyDistributionMessage
             {
                 case 1:
                     msg.Id = cis.ReadUInt32();
+                    hasId = true;
                     break;
                 case 2:
                     msg.Iteration = cis.ReadUInt32();
+                    hasIteration = true;
                     break;
                 case 3:
                     msg.ChainKey = cis.ReadBytes().ToByteArray();
@@ -50,6 +54,11 @@ public sealed class SenderKeyDistributionMessage
                     cis.SkipLastField();
                     break;
             }
+        }
+
+        if (!hasId || !hasIteration)
+        {
+            throw new InvalidDataException("SenderKeyDistributionMessage is missing required id or iteration.");
         }
 
         if (msg.ChainKey.Length != 32 || msg.SigningKey.Length != 32)
@@ -126,6 +135,9 @@ public sealed class SenderKeyMessage
         };
 
         var cis = new CodedInputStream(data, 1, payloadLen - 1);
+        bool hasId = false;
+        bool hasIteration = false;
+        bool hasCiphertext = false;
         uint tag;
         while ((tag = cis.ReadTag()) != 0)
         {
@@ -133,17 +145,25 @@ public sealed class SenderKeyMessage
             {
                 case 1:
                     msg.Id = cis.ReadUInt32();
+                    hasId = true;
                     break;
                 case 2:
                     msg.Iteration = cis.ReadUInt32();
+                    hasIteration = true;
                     break;
                 case 3:
                     msg.Ciphertext = cis.ReadBytes().ToByteArray();
+                    hasCiphertext = true;
                     break;
                 default:
                     cis.SkipLastField();
                     break;
             }
+        }
+
+        if (!hasId || !hasIteration || !hasCiphertext)
+        {
+            throw new InvalidDataException("SenderKeyMessage is missing required id, iteration, or ciphertext.");
         }
 
         return msg;

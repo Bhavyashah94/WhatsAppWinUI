@@ -247,6 +247,99 @@ public sealed class NoiseFrameCodecTests
             NoiseCertVerifier.VerifyServerCert(chain, leaf.PublicKey));
     }
 
+    [TestMethod]
+    public void NoiseCertVerifier_RejectsMissingRequiredSerialAndIssuerSerialFields()
+    {
+        var root = Curve25519.GenerateKeyPair();
+        var intermediate = Curve25519.GenerateKeyPair();
+        var leaf = Curve25519.GenerateKeyPair();
+
+        byte[] BuildChain(
+            CertChain.Types.NoiseCertificate.Types.Details intermediateDetailsObj,
+            CertChain.Types.NoiseCertificate.Types.Details leafDetailsObj)
+        {
+            byte[] intermediateBytes = intermediateDetailsObj.ToByteArray();
+            byte[] leafBytes = leafDetailsObj.ToByteArray();
+            return new CertChain
+            {
+                Intermediate = new CertChain.Types.NoiseCertificate
+                {
+                    Details = ByteString.CopyFrom(intermediateBytes),
+                    Signature = ByteString.CopyFrom(XEdDSA.Sign(root.PrivateKey, intermediateBytes))
+                },
+                Leaf = new CertChain.Types.NoiseCertificate
+                {
+                    Details = ByteString.CopyFrom(leafBytes),
+                    Signature = ByteString.CopyFrom(XEdDSA.Sign(intermediate.PrivateKey, leafBytes))
+                }
+            }.ToByteArray();
+        }
+
+        // Intermediate missing IssuerSerial (proto2 default 0 would otherwise match RootIssuerSerial)
+        byte[] missingIntermediateIssuer = BuildChain(
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                Serial = 10,
+                Key = ByteString.CopyFrom(intermediate.PublicKey),
+            },
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                Serial = 11,
+                IssuerSerial = 10,
+                Key = ByteString.CopyFrom(leaf.PublicKey),
+            });
+        Assert.ThrowsException<InvalidDataException>(() =>
+            NoiseCertVerifier.VerifyServerCertWithRoot(missingIntermediateIssuer, leaf.PublicKey, root.PublicKey));
+
+        // Intermediate missing Serial
+        byte[] missingIntermediateSerial = BuildChain(
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                IssuerSerial = NoiseCertVerifier.RootIssuerSerial,
+                Key = ByteString.CopyFrom(intermediate.PublicKey),
+            },
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                Serial = 11,
+                IssuerSerial = 0,
+                Key = ByteString.CopyFrom(leaf.PublicKey),
+            });
+        Assert.ThrowsException<InvalidDataException>(() =>
+            NoiseCertVerifier.VerifyServerCertWithRoot(missingIntermediateSerial, leaf.PublicKey, root.PublicKey));
+
+        // Leaf missing IssuerSerial (even if intermediate Serial == 0)
+        byte[] missingLeafIssuer = BuildChain(
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                Serial = 0,
+                IssuerSerial = NoiseCertVerifier.RootIssuerSerial,
+                Key = ByteString.CopyFrom(intermediate.PublicKey),
+            },
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                Serial = 11,
+                Key = ByteString.CopyFrom(leaf.PublicKey),
+            });
+        Assert.ThrowsException<InvalidDataException>(() =>
+            NoiseCertVerifier.VerifyServerCertWithRoot(missingLeafIssuer, leaf.PublicKey, root.PublicKey));
+
+        // Leaf missing Serial
+        byte[] missingLeafSerial = BuildChain(
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                Serial = 10,
+                IssuerSerial = NoiseCertVerifier.RootIssuerSerial,
+                Key = ByteString.CopyFrom(intermediate.PublicKey),
+            },
+            new CertChain.Types.NoiseCertificate.Types.Details
+            {
+                IssuerSerial = 10,
+                Key = ByteString.CopyFrom(leaf.PublicKey),
+            });
+        Assert.ThrowsException<InvalidDataException>(() =>
+            NoiseCertVerifier.VerifyServerCertWithRoot(missingLeafSerial, leaf.PublicKey, root.PublicKey));
+    }
+
     private static byte[] EncodePackedNode(Node node)
     {
         var encoder = new BinaryEncoder();

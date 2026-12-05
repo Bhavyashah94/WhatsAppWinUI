@@ -23,16 +23,33 @@ public sealed class FlowAndBusinessInteractiveTests
     private sealed class MockFlowHttpClient : IHttpClient
     {
         public Dictionary<string, string> GetJsonResponses { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, byte[]> GetBytesResponses { get; } = new(StringComparer.Ordinal);
+        public IReadOnlyDictionary<string, string>? LastGetHeaders { get; private set; }
         public Func<Uri, string, string>? OnPost { get; set; }
         public ConcurrentQueue<(Uri Url, string Body)> Posts { get; } = new();
 
         public Task<byte[]> GetBytesAsync(Uri url, long maxBytes = 64 * 1024 * 1024, CancellationToken ct = default)
         {
+            if (GetBytesResponses.TryGetValue(url.ToString(), out byte[]? bytes))
+            {
+                return Task.FromResult(bytes);
+            }
             if (GetJsonResponses.TryGetValue(url.ToString(), out string? json))
             {
                 return Task.FromResult(Encoding.UTF8.GetBytes(json));
             }
             throw new HttpRequestException($"Missing mock GET {url}");
+        }
+
+        public Task<byte[]> GetBytesAsync(
+            Uri url,
+            IReadOnlyDictionary<string, string>? headers,
+            long maxBytes = 64 * 1024 * 1024,
+            bool truncateAtMaxBytes = false,
+            CancellationToken ct = default)
+        {
+            LastGetHeaders = headers;
+            return GetBytesAsync(url, maxBytes, ct);
         }
 
         public Task<byte[]> PostBytesAsync(Uri url, ReadOnlyMemory<byte> body, string contentType = "application/octet-stream", CancellationToken ct = default)
@@ -110,6 +127,67 @@ public sealed class FlowAndBusinessInteractiveTests
             """{"action":"ping"}""",
             serverPem);
         Assert.IsTrue(endpointResp.Contains("\"screen\":\"NEXT\""), endpointResp);
+
+        // Empty aesKey/iv arrays should fall back to generated 16-byte key/iv consistently for encrypt & decrypt.
+        string emptyKeyResp = await flowClient.SendEncryptedDataExchangeAsync(
+            new Uri("https://biz.example.com/flows"),
+            """{"action":"ping"}""",
+            serverPem,
+            aesKey: [],
+            iv: []);
+        Assert.IsTrue(emptyKeyResp.Contains("\"screen\":\"NEXT\""), emptyKeyResp);
+    }
+
+    [TestMethod]
+    public async Task FlowClient_GetFlowData_ValidatesEmptyResponseMissingFlowIdAndEndpointPublicKey()
+    {
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var mex = new MexClient(wire.Iq);
+        var flowClient = new FlowClient(mex);
+        Jid bizPn = Jid.Pn("919900000055");
+
+        // 1. Empty extensions_flow_data -> METADATA_EMPTY_RESPONSE
+        Task<GalaxyFlowDataResult> emptyTask = flowClient.GetFlowDataAsync(bizPn, "flow_1");
+        Node iq1 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue>
+        {
+            ["id"] = iq1.GetAttr("id")!,
+            ["type"] = "result"
+        }, new[]
+        {
+            new Node("result", """{"data":{"xwa_extensions_get_flow_data":{"extensions_flow_data":[]}}}""")
+        }));
+        var ex1 = await Assert.ThrowsExceptionAsync<BusinessCatalogException>(() => emptyTask);
+        Assert.IsTrue(ex1.Message.Contains("METADATA_EMPTY_RESPONSE"), ex1.Message);
+
+        // 2. Non-empty extensions_flow_data without matching flow_id -> METADATA_INVALID_EXTENSIONS_ID
+        Task<GalaxyFlowDataResult> mismatchTask = flowClient.GetFlowDataAsync(bizPn, "flow_expected");
+        Node iq2 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue>
+        {
+            ["id"] = iq2.GetAttr("id")!,
+            ["type"] = "result"
+        }, new[]
+        {
+            new Node("result", """{"data":{"xwa_extensions_get_flow_data":{"extensions_flow_data":[{"flow_id":"flow_other","extensions":{"metadata":{"flow_name":"other"}}}]}}}""")
+        }));
+        var ex2 = await Assert.ThrowsExceptionAsync<BusinessCatalogException>(() => mismatchTask);
+        Assert.IsTrue(ex2.Message.Contains("METADATA_INVALID_EXTENSIONS_ID"), ex2.Message);
+
+        // 3. requireEndpointPublicKey: true with missing signature -> METADATA_INVALID_PUBLIC_KEY
+        Task<GalaxyFlowDataResult> missingSigTask = flowClient.GetFlowDataAsync(bizPn, "flow_1", requireEndpointPublicKey: true);
+        Node iq3 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue>
+        {
+            ["id"] = iq3.GetAttr("id")!,
+            ["type"] = "result"
+        }, new[]
+        {
+            new Node("result", """{"data":{"xwa_extensions_get_flow_data":{"extensions_flow_data":[{"flow_id":"flow_1","extensions":{"metadata":{"flow_name":"demo"}}}],"endpoint_public_key":{"key":"PEM","signature":""}}}}""")
+        }));
+        var ex3 = await Assert.ThrowsExceptionAsync<BusinessCatalogException>(() => missingSigTask);
+        Assert.IsTrue(ex3.Message.Contains("METADATA_INVALID_PUBLIC_KEY"), ex3.Message);
     }
 
     [TestMethod]
@@ -179,9 +257,19 @@ public sealed class FlowAndBusinessInteractiveTests
         Node llStanza = await wire.ReadClientNodeAsync();
         Assert.AreEqual("media", llStanza.GetAttr("type"));
 
-        await sender.SendScheduledCallAsync(bobBare, 1800000000000, title: "Sync");
+        SendMessageResult schedRes = await sender.SendScheduledCallAsync(bobBare, 1800000000000, title: "Sync");
         Node scStanza = await wire.ReadClientNodeAsync();
-        Assert.AreEqual("text", scStanza.GetAttr("type"));
+        Assert.AreEqual("event", scStanza.GetAttr("type"));
+        Assert.AreEqual("creation", scStanza.GetChild("meta")?.GetAttr("event_type"));
+
+        await sender.EditScheduledCallAsync(
+            bobBare,
+            new MessageKey { Id = schedRes.MessageId, RemoteJid = bobBare.ToString(), FromMe = true },
+            title: "Sync",
+            scheduledTimestampMs: 1800000000000);
+        Node cancelScStanza = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("event", cancelScStanza.GetAttr("type"));
+        Assert.AreEqual("edit", cancelScStanza.GetChild("meta")?.GetAttr("event_type"));
     }
 
     [TestMethod]
@@ -195,6 +283,19 @@ public sealed class FlowAndBusinessInteractiveTests
         var http = new MockFlowHttpClient();
         http.GetJsonResponses["https://example.com/article"] =
             "<html><head><meta property=\"og:title\" content=\"Article One\"><meta property=\"og:description\" content=\"Summary here\"></head></html>";
+        http.GetJsonResponses["https://www.youtube.com/watch?v=3Zmk5G6h-qo"] =
+            "<html><head>" + new string(' ', 700_000)
+            + "<title>Sitar Focus - YouTube</title>"
+            + "<meta property=\"og:url\" content=\"https://www.youtube.com/watch?v=3Zmk5G6h-qo\">"
+            + "<meta property=\"og:title\" content=\"Sitar For A Focused Mind &amp; Study\">"
+            + "<meta property=\"og:type\" content=\"video.other\">"
+            + "<meta property=\"og:description\" content=\"Meditation music\">"
+            + "<meta property=\"og:image\" content=\"https://i.ytimg.com/vi/3Zmk5G6h-qo/maxresdefault.jpg?sqp=abc&amp;rs=def\">"
+            + "</head></html>";
+        http.GetJsonResponses["https://i.ytimg.com/vi/3Zmk5G6h-qo/maxresdefault.jpg?sqp=abc&rs=def"] = string.Empty;
+        http.GetBytesResponses["https://i.ytimg.com/vi/3Zmk5G6h-qo/maxresdefault.jpg?sqp=abc&rs=def"] =
+            [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0xD0, 0x05, 0x00, .. new byte[120_000]]; // 1280x720 > 64KB
+        http.GetBytesResponses["https://i.ytimg.com/vi/3Zmk5G6h-qo/mqdefault.jpg"] = [0xFF, 0xD8, 0xFF, 0xD9];
 
         await using var backend = new SqliteBackend(":memory:", 1);
         DeviceCredentials creds = await backend.Device.LoadOrCreateAsync();
@@ -221,5 +322,50 @@ public sealed class FlowAndBusinessInteractiveTests
         Assert.IsNotNull(lp);
         Assert.AreEqual("Article One", lp.Title);
         Assert.AreEqual("Summary here", lp.Description);
+        Assert.IsFalse(lp.IsVideo);
+
+        LinkPreviewData? yt = await LinkPreviewFetcher.FetchAsync(http, "https://www.youtube.com/watch?v=3Zmk5G6h-qo");
+        Assert.IsNotNull(yt);
+        Assert.AreEqual("Sitar For A Focused Mind & Study", yt.Title);
+        Assert.AreEqual("Meditation music", yt.Description);
+        Assert.IsTrue(yt.IsVideo);
+        CollectionAssert.AreEqual(new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 }, yt.ThumbnailBytes);
+        Assert.IsNotNull(yt.HqThumbnailBytes);
+        Assert.AreEqual(120_011, yt.HqThumbnailBytes.Length);
+        Assert.AreEqual(1280u, yt.HqThumbnailWidth);
+        Assert.AreEqual(720u, yt.HqThumbnailHeight);
+    }
+
+    [TestMethod]
+    public async Task LinkPreviewFetcher_SkipsHatchPeerPairing_ResolvesFallbacks_AndPropagatesCancellation()
+    {
+        var http = new MockFlowHttpClient();
+        http.GetJsonResponses["https://meta.ai/peer/accept#secret"] = "<html><head><title>Should Not Fetch</title></head></html>";
+        http.GetJsonResponses["https://www.muse.ai/hatch/peer/accept/#secret"] = "<html><head><title>Should Not Fetch</title></head></html>";
+        http.GetJsonResponses["https://meta.ai/about"] =
+            "<html><head><meta property=\"og:url\" content=\"/canonical\"><meta property=\"og:title\" content=\"Meta AI\"><meta name=\"twitter:image:src\" content=\"/img/card.png\"></head></html>";
+        http.GetBytesResponses["https://meta.ai/img/card.png"] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+        Assert.IsNull(await LinkPreviewFetcher.FetchAsync(http, "Join https://meta.ai/peer/accept#secret"));
+        Assert.IsNull(await LinkPreviewFetcher.FetchAsync(http, "Join https://www.muse.ai/hatch/peer/accept/#secret"));
+
+        LinkPreviewData? normal = await LinkPreviewFetcher.FetchAsync(http, "Visit https://meta.ai/about");
+        Assert.IsNotNull(normal);
+        Assert.AreEqual("https://meta.ai/canonical", normal.CanonicalUrl);
+        Assert.AreEqual("Meta AI", normal.Title);
+        Assert.IsNotNull(normal.ThumbnailBytes);
+
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        bool canceled = false;
+        try
+        {
+            await LinkPreviewFetcher.FetchAsync(http, "Visit https://meta.ai/about", cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            canceled = true;
+        }
+        Assert.IsTrue(canceled);
     }
 }

@@ -292,4 +292,79 @@ public sealed class NewsletterOrchestrationTests
         Assert.IsTrue(drained.OfType<NewsletterMessageReceivedEvent>().Any(e => e.MessageId == "IN-NL-1" && e.ServerId == 950UL));
         Assert.IsTrue(drained.OfType<NewsletterLiveUpdateEvent>().Any(e => e.ChannelJid == channelJid.ToString() && e.Messages[0].Reactions[0].Count == 33));
     }
+
+    [TestMethod]
+    public async Task NewsletterClient_JoinLeaveStateErrorsAndPinUnpinSnapshotValidation_MatchCanonical()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        DeviceCredentials creds = await backend.Device.LoadOrCreateAsync();
+        creds.Pn = Jid.PnDevice("15550000001", 1);
+        creds.Lid = Jid.LidDevice("100000000000001", 1);
+        await backend.Device.SaveAsync(creds);
+
+        Jid channelJid = Jid.Parse("120363000000000099@newsletter");
+        var lidPn = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        var now = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1710003000));
+
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var usync = new UsyncClient(wire.Iq, backend, lidPn, now);
+        var preKeys = new PreKeyFetchClient(wire.Iq, backend, lidPn, creds);
+        var retry = new RetryCoordinator(wire.Socket, backend, preKeys, lidPn, creds, e => events.Writer.WriteAsync(e));
+        var sender = new MessageSender(wire.Socket, usync, preKeys, backend, lidPn, creds, retry, now);
+        var mex = new MexClient(wire.Iq);
+        var nl = new NewsletterClient(wire.Iq, mex, wire.Socket, sender, lidPn, null, e => events.Writer.WriteAsync(e), now);
+
+        // JoinAsync with DELETED state throws 404 MexException and does not emit NewsletterJoinedEvent
+        Task<NewsletterMetadata> joinDeletedTask = nl.JoinAsync(channelJid);
+        Node joinDeletedIq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(BuildMexResult(joinDeletedIq.GetAttr("id")!, $$"""
+            {"data":{"xwa2_newsletter_join_v2":{"id":"{{channelJid}}","state":{"type":"DELETED"} } } }
+            """));
+        MexException joinDeletedEx = await Assert.ThrowsExceptionAsync<MexException>(() => joinDeletedTask);
+        Assert.AreEqual(404, joinDeletedEx.ErrorCode);
+
+        // LeaveAsync with SUSPENDED state throws 423 MexException and does not emit NewsletterLeftEvent
+        Task leaveSuspendedTask = nl.LeaveAsync(channelJid);
+        Node leaveSuspendedIq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(BuildMexResult(leaveSuspendedIq.GetAttr("id")!, $$"""
+            {"data":{"xwa2_newsletter_leave_v2":{"id":"{{channelJid}}","state":{"type":"SUSPENDED"} } } }
+            """));
+        MexException leaveSuspendedEx = await Assert.ThrowsExceptionAsync<MexException>(() => leaveSuspendedTask);
+        Assert.AreEqual(423, leaveSuspendedEx.ErrorCode);
+
+        // PinMessagesAsync with null pinned_messages throws InvalidDataException
+        Task pinNullTask = nl.PinMessagesAsync(channelJid, [101UL]);
+        Node pinNullIq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(BuildMexResult(pinNullIq.GetAttr("id")!, """
+            {"data":{"xwa2_newsletter_pin_messages":{"thread_metadata":{"pinned_messages":null}}}}
+            """));
+        await Assert.ThrowsExceptionAsync<InvalidDataException>(() => pinNullTask);
+
+        // UnpinMessagesAsync with missing thread_metadata throws InvalidDataException
+        Task unpinNullTask = nl.UnpinMessagesAsync(channelJid, [101UL]);
+        Node unpinNullIq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(BuildMexResult(unpinNullIq.GetAttr("id")!, """
+            {"data":{"xwa2_newsletter_unpin_messages":{}}}
+            """));
+        await Assert.ThrowsExceptionAsync<InvalidDataException>(() => unpinNullTask);
+
+        // Valid PinMessagesAsync and UnpinMessagesAsync succeed
+        Task pinOkTask = nl.PinMessagesAsync(channelJid, [101UL]);
+        Node pinOkIq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(BuildMexResult(pinOkIq.GetAttr("id")!, """
+            {"data":{"xwa2_newsletter_pin_messages":{"thread_metadata":{"pinned_messages":{"pinned_messages":[]}}}}}
+            """));
+        await pinOkTask;
+
+        Task unpinOkTask = nl.UnpinMessagesAsync(channelJid, [101UL]);
+        Node unpinOkIq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(BuildMexResult(unpinOkIq.GetAttr("id")!, """
+            {"data":{"xwa2_newsletter_unpin_messages":{"thread_metadata":{"pinned_messages":{"pinned_messages":[]}}}}}
+            """));
+        await unpinOkTask;
+
+        Assert.IsFalse(events.Reader.TryRead(out _));
+    }
 }

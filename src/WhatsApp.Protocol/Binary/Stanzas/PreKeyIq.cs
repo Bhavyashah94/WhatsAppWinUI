@@ -14,6 +14,16 @@ public sealed record PreKeyFetchOutcome(
     IReadOnlyDictionary<Jid, PreKeyBundle> Bundles,
     IReadOnlyList<RejectedPreKeyDevice> RejectedDevices);
 
+public sealed record DigestKeyBundle(
+    uint RegistrationId,
+    byte KeyType,
+    byte[] IdentityKey,
+    uint SignedPreKeyId,
+    byte[] SignedPreKeyPublic,
+    byte[] SignedPreKeySignature,
+    IReadOnlyList<uint> PreKeyIds,
+    byte[] Hash);
+
 /// <summary>
 /// Signal pre-key count, digest, fetch, and upload IQ builders (<c>xmlns="encrypt"</c>).
 /// </summary>
@@ -36,6 +46,86 @@ public static class PreKeyIq
 
     public static Node BuildDigestKeyBundle(string iqId) =>
         StanzaBuilder.Iq(iqId, "get", Xmlns, StanzaBuilder.ServerPn, new Node("digest"));
+
+    public static DigestKeyBundle ParseDigestKeyBundle(Node response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        Node digestNode = response.GetChild("digest")
+            ?? throw new InvalidDataException("Missing <digest> child in digest key response.");
+
+        if (digestNode.GetChild("registration")?.Content is not NodeContent.BytesContent regBc
+            || !TryReadBigEndianUInt32(regBc.Bytes, out uint regId))
+        {
+            throw new InvalidDataException("Missing or invalid <registration> in digest key response.");
+        }
+
+        byte keyType = digestNode.GetChild("type")?.Content is NodeContent.BytesContent typeBc && typeBc.Bytes.Length == 1
+            ? typeBc.Bytes[0]
+            : throw new InvalidDataException("Missing or invalid <type> in digest key response.");
+
+        if (digestNode.GetChild("identity")?.Content is not NodeContent.BytesContent idBc)
+        {
+            throw new InvalidDataException("Missing <identity> in digest key response.");
+        }
+
+        byte[] identityPub32 = NormalizeCurvePublicKey32(idBc.Bytes);
+        if (identityPub32.Length != 32)
+        {
+            throw new InvalidDataException("Invalid <identity> length in digest key response.");
+        }
+
+        Node skeyNode = digestNode.GetChild("skey")
+            ?? throw new InvalidDataException("Missing <skey> in digest key response.");
+        if (skeyNode.GetChild("id")?.Content is not NodeContent.BytesContent skeyIdBc
+            || !TryReadKeyId24OrString(skeyIdBc.Bytes, out uint spkId)
+            || skeyNode.GetChild("value")?.Content is not NodeContent.BytesContent skeyValBc
+            || skeyNode.GetChild("signature")?.Content is not NodeContent.BytesContent skeySigBc
+            || skeySigBc.Bytes.Length != 64)
+        {
+            throw new InvalidDataException("Invalid <skey> in digest key response.");
+        }
+
+        byte[] spkPub32 = NormalizeCurvePublicKey32(skeyValBc.Bytes);
+        if (spkPub32.Length != 32)
+        {
+            throw new InvalidDataException("Invalid <skey><value> length in digest key response.");
+        }
+
+        Node listNode = digestNode.GetChild("list")
+            ?? throw new InvalidDataException("Missing <list> in digest key response.");
+        var keyIds = new List<uint>();
+        if (listNode.Content is NodeContent.NodesContent nodesContent)
+        {
+            foreach (Node keyNode in nodesContent.Nodes)
+            {
+                if (keyNode.Content is NodeContent.BytesContent keyIdBc
+                    && TryReadKeyId24OrString(keyIdBc.Bytes, out uint keyId))
+                {
+                    keyIds.Add(keyId);
+                }
+                else
+                {
+                    throw new InvalidDataException("Invalid pre-key ID entry in digest <list>.");
+                }
+            }
+        }
+
+        if (digestNode.GetChild("hash")?.Content is not NodeContent.BytesContent hashBc
+            || hashBc.Bytes.Length != 20)
+        {
+            throw new InvalidDataException("Missing or invalid 20-byte <hash> in digest key response.");
+        }
+
+        return new DigestKeyBundle(
+            regId,
+            keyType,
+            identityPub32,
+            spkId,
+            spkPub32,
+            skeySigBc.Bytes,
+            keyIds,
+            hashBc.Bytes);
+    }
 
     public static Node BuildFetchPreKeys(string iqId, IReadOnlyList<Jid> jids, string? reason = null)
     {

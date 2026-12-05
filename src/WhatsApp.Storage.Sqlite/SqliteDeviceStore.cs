@@ -44,24 +44,7 @@ internal sealed class SqliteDeviceStore : IDeviceStore
     public ValueTask ClearPairingAsync(CancellationToken ct = default) =>
         new(_runner.RunWriteTransactionAsync(async (conn, token) =>
         {
-            using (var updateDevice = conn.CreateCommand())
-            {
-                updateDevice.CommandText = """
-                    UPDATE device
-                    SET lid = NULL,
-                        pn = NULL,
-                        lid_migrated = 0,
-                        server_static_public = NULL,
-                        edge_routing_info = NULL,
-                        account_identity_bytes = NULL,
-                        next_pre_key_id = 1,
-                        updated_at = $updatedAt
-                    WHERE id = $id;
-                    """;
-                updateDevice.Parameters.AddWithValue("$id", _deviceId);
-                updateDevice.Parameters.AddWithValue("$updatedAt", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                await updateDevice.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-            }
+            await UpsertDeviceAsync(conn, DeviceCredentials.CreateNew(), token).ConfigureAwait(false);
 
             foreach (string table in new[]
             {
@@ -79,7 +62,16 @@ internal sealed class SqliteDeviceStore : IDeviceStore
                 "tc_tokens",
                 "msg_secrets",
                 "inbound_retry_counts",
-                "outbound_retry_cache"
+                "outbound_retry_cache",
+                "pending_history_syncs",
+                "history_sync_state",
+                "label_chats",
+                "labels",
+                "messages",
+                "active_message_ranges",
+                "chats",
+                "contacts",
+                "groups"
             })
             {
                 using var clearCmd = conn.CreateCommand();
@@ -222,6 +214,23 @@ internal sealed class SqliteDeviceStore : IDeviceStore
         cmd.Parameters.AddWithValue("$updatedAt", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+        if (credentials.Lid is { } lid && credentials.Pn is { } pn)
+        {
+            using var mapCmd = conn.CreateCommand();
+            mapCmd.CommandText = """
+                INSERT INTO lid_pn_mapping (lid, device_id, phone_number, learning_source, updated_at)
+                VALUES ($lid, $deviceId, $pn, 'device', $updatedAt)
+                ON CONFLICT(lid, device_id) DO UPDATE SET
+                    phone_number = excluded.phone_number,
+                    updated_at = excluded.updated_at;
+                """;
+            mapCmd.Parameters.AddWithValue("$lid", lid.ToNonAdString());
+            mapCmd.Parameters.AddWithValue("$deviceId", _deviceId);
+            mapCmd.Parameters.AddWithValue("$pn", SqliteProtocolStore.NormalizePhoneJid(pn.ToNonAdString()));
+            mapCmd.Parameters.AddWithValue("$updatedAt", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            await mapCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
     }
 
     internal static byte[] SerializeKeyPair(KeyPair keyPair)

@@ -191,6 +191,88 @@ public sealed class PairCodeAndSyncdOrchestrationTests
     }
 
     [TestMethod]
+    public async Task PairingHandler_RefreshCodeNotification_RequiresMatchingRef()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        var creds = await backend.Device.LoadOrCreateAsync();
+        byte[] activeRef = [0x0A, 0x0B, 0x0C];
+        var events = new List<WhatsAppEvent>();
+
+        await using var handler = new PairingHandler(
+            (_, _) => ValueTask.CompletedTask,
+            backend.Device,
+            creds,
+            evt => { events.Add(evt); return ValueTask.CompletedTask; },
+            sendIqAsync: (_, _) => ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+            {
+                new("link_code_companion_reg", new Node[] { new("link_code_pairing_ref", activeRef) })
+            })));
+
+        Node MakeRefresh(string id, byte[] refBytes) => new(
+            "notification",
+            new Dictionary<string, NodeValue> { ["id"] = id, ["from"] = "s.whatsapp.net", ["type"] = "link_code_companion_reg" },
+            new Node[]
+            {
+                new("link_code_companion_reg", new Dictionary<string, NodeValue> { ["stage"] = "refresh_code" }, new Node[]
+                {
+                    new("link_code_pairing_ref", refBytes)
+                })
+            });
+
+        // No active flow -> ignored
+        Assert.IsTrue(await handler.HandleNotificationAsync(MakeRefresh("r-0", activeRef)));
+        Assert.AreEqual(0, events.OfType<PairCodeRefreshRequestedEvent>().Count());
+
+        await handler.RequestPairCodeAsync(new PairCodeOptions { PhoneNumber = "919876543210" });
+
+        // Mismatched ref -> ignored
+        Assert.IsTrue(await handler.HandleNotificationAsync(MakeRefresh("r-1", [0x99, 0x99])));
+        Assert.AreEqual(0, events.OfType<PairCodeRefreshRequestedEvent>().Count());
+
+        // Matching ref -> emits PairCodeRefreshRequestedEvent
+        Assert.IsTrue(await handler.HandleNotificationAsync(MakeRefresh("r-2", activeRef)));
+        Assert.AreEqual(1, events.OfType<PairCodeRefreshRequestedEvent>().Count());
+    }
+
+    [TestMethod]
+    public async Task PairingHandler_PrimaryHelloWithBadCiphertext_EmitsPairErrorEvent()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        var creds = await backend.Device.LoadOrCreateAsync();
+        byte[] pairingRef = [0x11, 0x22, 0x33];
+        var events = new List<WhatsAppEvent>();
+
+        await using var handler = new PairingHandler(
+            (_, _) => ValueTask.CompletedTask,
+            backend.Device,
+            creds,
+            evt => { events.Add(evt); return ValueTask.CompletedTask; },
+            sendIqAsync: (_, _) => ValueTask.FromResult(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+            {
+                new("link_code_companion_reg", new Node[] { new("link_code_pairing_ref", pairingRef) })
+            })));
+
+        await handler.RequestPairCodeAsync(new PairCodeOptions { PhoneNumber = "919876543210" });
+
+        var bogusPrimaryHello = new Node(
+            "notification",
+            new Dictionary<string, NodeValue> { ["id"] = "ph-bad", ["from"] = "s.whatsapp.net", ["type"] = "link_code_companion_reg" },
+            new Node[]
+            {
+                new("link_code_companion_reg", new Dictionary<string, NodeValue> { ["stage"] = "primary_hello" }, new Node[]
+                {
+                    new("link_code_pairing_wrapped_primary_ephemeral_pub", new byte[PairCodeCrypto.WrappedEphemeralSizeBytes]),
+                    new("primary_identity_pub", new byte[32]),
+                    new("link_code_pairing_ref", pairingRef)
+                })
+            });
+
+        Assert.IsTrue(await handler.HandleNotificationAsync(bogusPrimaryHello));
+        var err = events.OfType<PairErrorEvent>().Single();
+        Assert.AreEqual(400, err.ErrorCode);
+    }
+
+    [TestMethod]
     public async Task AppStateKeyShare_SavedFromSelfAndServerSyncTriggersSyncdCoordinator()
     {
         await using var backend = new SqliteBackend(":memory:");

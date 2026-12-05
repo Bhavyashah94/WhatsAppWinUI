@@ -245,13 +245,14 @@ public sealed class OfflineBatchCoordinator : IAsyncDisposable
 
     private async Task RunDebouncedBatchAsync(CancellationTokenSource cts)
     {
+        CancellationToken token = cts.Token;
         try
         {
-            await Task.Delay(_options.RequestDebounce, _options.TimeProvider, cts.Token).ConfigureAwait(false);
+            await Task.Delay(_options.RequestDebounce, _options.TimeProvider, token).ConfigureAwait(false);
             bool shouldSend;
             lock (_gate)
             {
-                if (!_armed || _completed || cts.IsCancellationRequested)
+                if (!_armed || _completed || token.IsCancellationRequested || !ReferenceEquals(_debounceCts, cts))
                 {
                     return;
                 }
@@ -351,7 +352,7 @@ public sealed class OfflineBatchCoordinator : IAsyncDisposable
 
         lock (_gate)
         {
-            if (_completed)
+            if (_completed || Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }

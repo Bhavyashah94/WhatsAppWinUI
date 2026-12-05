@@ -88,12 +88,12 @@ public sealed class SyncdCoordinatorTests
         snapshot.Records.Add(mut1.Record);
         ExternalBlobReference snapRef = http.BuildReference("/v/t62/snap-v1?auth=1", snapshot.ToByteArray());
 
-        // External Patch v2 with PushNameSetting("Bhavya")
+        // External Patch v2 with PushNameSetting("Alex")
         byte[] idx2 = Encoding.UTF8.GetBytes("[\"setting_pushName\"]");
         var (mut2, valMac2) = AppStateMutationCodec.EncodeRecord(
             SyncdMutation.Types.SyncdOperation.Set,
             idx2,
-            new SyncActionValue { Timestamp = 200, PushNameSetting = new SyncActionValue.Types.PushNameSetting { Name = "Bhavya" } },
+            new SyncActionValue { Timestamp = 200, PushNameSetting = new SyncActionValue.Types.PushNameSetting { Name = "Alex" } },
             keys,
             KeyId,
             Enumerable.Repeat((byte)0x02, 16).ToArray());
@@ -129,7 +129,7 @@ public sealed class SyncdCoordinatorTests
                 }
 
                 Assert.AreEqual("1", reqCol.GetAttr("version"));
-                Assert.IsNull(reqCol.GetAttr("return_snapshot"));
+                Assert.AreEqual("false", reqCol.GetAttr("return_snapshot"));
                 return new ValueTask<Node>(BuildSyncResponse(AppStateCollections.Regular, hasMore: false, patches: [patch2Header]));
             },
             emitEventAsync: ev =>
@@ -148,7 +148,7 @@ public sealed class SyncdCoordinatorTests
         CollectionAssert.AreEqual(hash2, storedHash);
 
         var updatedCreds = await backend.Device.LoadAsync();
-        Assert.AreEqual("Bhavya", updatedCreds?.PushName);
+        Assert.AreEqual("Alex", updatedCreds?.PushName);
 
         var appStateEvents = events.OfType<AppStateUpdatedEvent>().ToArray();
         Assert.AreEqual(2, appStateEvents.Length);
@@ -325,6 +325,289 @@ public sealed class SyncdCoordinatorTests
 
         byte[] compIdxMac = compMut.Record.Index.Blob.ToByteArray();
         CollectionAssert.AreEqual(compValMac, await backend.AppSync.GetMutationMacAsync(AppStateCollections.RegularLow, compIdxMac));
+    }
+
+    [TestMethod]
+    public async Task SyncCollectionAsync_AllowSnapshotMacMismatch_VerifiesPerRecordMacsAndCommitsPins()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.AppSync.SaveSyncKeyAsync(KeyId, MasterKey);
+
+        var http = new MockCdnHttpClient();
+        var keys = AppStateKeys.Expand(MasterKey);
+        var events = new List<WhatsAppEvent>();
+
+        byte[] idxPin = Encoding.UTF8.GetBytes("[\"pin_v1\",\"15550100999@s.whatsapp.net\"]");
+        var (mutPin, _) = AppStateMutationCodec.EncodeRecord(
+            SyncdMutation.Types.SyncdOperation.Set,
+            idxPin,
+            new SyncActionValue { Timestamp = 500, PinAction = new SyncActionValue.Types.PinAction { Pinned = true } },
+            keys,
+            KeyId,
+            Enumerable.Repeat((byte)0x05, 16).ToArray());
+
+        // Intentionally corrupt aggregate Snapshot.Mac (simulating drifted phone ltHash on regular_low)
+        // while keeping valid AES-CBC + ContentMAC + IndexMAC on the record itself.
+        var snapshot = new SyncdSnapshot
+        {
+            Version = new SyncdVersion { Version = 101 },
+            KeyId = new KeyId { Id = ByteString.CopyFrom(KeyId) },
+            Mac = ByteString.CopyFrom(new byte[32])
+        };
+        snapshot.Records.Add(mutPin.Record);
+        ExternalBlobReference snapRef = http.BuildReference("/v/t62/reglow-v101?auth=1", snapshot.ToByteArray());
+
+        await using var coordinator = new SyncdCoordinator(
+            backend,
+            http,
+            (_, _) => new ValueTask<Node>(BuildSyncResponse(AppStateCollections.RegularLow, hasMore: false, snapRef: snapRef)),
+            emitEventAsync: ev => { events.Add(ev); return ValueTask.CompletedTask; });
+
+        await Assert.ThrowsExceptionAsync<AppStateException>(() =>
+            coordinator.SyncCollectionAsync(AppStateCollections.RegularLow, validateMacs: true));
+
+        IReadOnlyList<DecodedAppStateMutation> mutations = await coordinator.SyncCollectionAsync(
+            AppStateCollections.RegularLow,
+            validateMacs: true,
+            allowSnapshotMacMismatch: true);
+
+        Assert.AreEqual(1, mutations.Count);
+        var (ver, _) = await backend.AppSync.GetCollectionStateAsync(AppStateCollections.RegularLow);
+        Assert.AreEqual(101UL, ver);
+
+        IReadOnlyList<WhatsApp.Protocol.HistorySync.ChatSummary> chats = await backend.History.GetChatsAsync(limit: 10);
+        Assert.AreEqual(1, chats.Count);
+        Assert.IsTrue(chats[0].Pinned);
+    }
+
+    [TestMethod]
+    public async Task SyncCollectionsResilientAsync_IsolatesFailingCollection_AndRecoversSnapshotMacMismatch()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.AppSync.SaveSyncKeyAsync(KeyId, MasterKey);
+
+        var http = new MockCdnHttpClient();
+        var keys = AppStateKeys.Expand(MasterKey);
+        byte[] missingKeyId = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+
+        byte[] idxPin = Encoding.UTF8.GetBytes("[\"pin_v1\",\"15550100888@s.whatsapp.net\"]");
+        var (mutPin, _) = AppStateMutationCodec.EncodeRecord(
+            SyncdMutation.Types.SyncdOperation.Set,
+            idxPin,
+            new SyncActionValue { Timestamp = 500, PinAction = new SyncActionValue.Types.PinAction { Pinned = true } },
+            keys,
+            KeyId,
+            Enumerable.Repeat((byte)0x06, 16).ToArray());
+        byte[] bogusSnapMac = new byte[32];
+        bogusSnapMac[0] = 0xAA;
+        var badMacSnapshot = new SyncdSnapshot
+        {
+            Version = new SyncdVersion { Version = 101 },
+            Mac = ByteString.CopyFrom(bogusSnapMac),
+            KeyId = new KeyId { Id = ByteString.CopyFrom(KeyId) }
+        };
+        badMacSnapshot.Records.Add(mutPin.Record);
+        ExternalBlobReference snapRef = http.BuildReference("/appstate/resilient-low.bin", badMacSnapshot.ToByteArray());
+
+        // RegularHigh has a patch signed by a missing key; RegularLow has a drifted SnapshotMac.
+        var missingKeyPatch = new SyncdPatch
+        {
+            Version = new SyncdVersion { Version = 2 },
+            KeyId = new KeyId { Id = ByteString.CopyFrom(missingKeyId) }
+        };
+
+        await using var coordinator = new SyncdCoordinator(
+            backend,
+            http,
+            (iq, _) =>
+            {
+                string[] requested = iq.GetChild("sync")!.GetChildren("collection")
+                    .Select(static c => c.GetAttr("name")!)
+                    .ToArray();
+                var cols = new List<Node>();
+                foreach (string col in requested)
+                {
+                    if (col == AppStateCollections.RegularHigh)
+                    {
+                        cols.Add(BuildSyncResponse(col, false, patches: [missingKeyPatch]).GetChild("sync")!.GetChild("collection")!);
+                    }
+                    else if (col == AppStateCollections.RegularLow)
+                    {
+                        cols.Add(BuildSyncResponse(col, false, snapRef: snapRef).GetChild("sync")!.GetChild("collection")!);
+                    }
+                }
+                return new ValueTask<Node>(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+                {
+                    new("sync", cols.ToArray())
+                }));
+            });
+
+        IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>> result =
+            await coordinator.SyncCollectionsResilientAsync([AppStateCollections.RegularHigh, AppStateCollections.RegularLow]);
+
+        Assert.IsTrue(result.ContainsKey(AppStateCollections.RegularLow));
+        Assert.AreEqual(1, result[AppStateCollections.RegularLow].Count);
+        var (verLow, _) = await backend.AppSync.GetCollectionStateAsync(AppStateCollections.RegularLow);
+        Assert.AreEqual(101UL, verLow);
+    }
+
+    [TestMethod]
+    public async Task SyncCollectionAsync_MissingKey_RequestsOnce_AndOrphanFlushesWhenKeySaved()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        var http = new MockCdnHttpClient();
+        var keys = AppStateKeys.Expand(MasterKey);
+        byte[] idxPin = Encoding.UTF8.GetBytes("[\"pin_v1\",\"15550100777@s.whatsapp.net\"]");
+        var (mutPin, valMac) = AppStateMutationCodec.EncodeRecord(
+            SyncdMutation.Types.SyncdOperation.Set,
+            idxPin,
+            new SyncActionValue { Timestamp = 600, PinAction = new SyncActionValue.Types.PinAction { Pinned = true } },
+            keys,
+            KeyId,
+            Enumerable.Repeat((byte)0x07, 16).ToArray());
+
+        byte[] ltHash = LtHash.SubtractThenAdd(LtHash.CreateEmpty(), subtractItems: null, addItems: [valMac]);
+        byte[] snapMac = AppStateHasher.GenerateSnapshotMac(ltHash, 1, AppStateCollections.RegularLow, keys.SnapshotMacKey);
+        var patch = new SyncdPatch
+        {
+            Version = new SyncdVersion { Version = 1 },
+            KeyId = new KeyId { Id = ByteString.CopyFrom(KeyId) },
+            SnapshotMac = ByteString.CopyFrom(snapMac)
+        };
+        patch.Mutations.Add(mutPin);
+        patch.PatchMac = ByteString.CopyFrom(AppStateHasher.GeneratePatchMac(patch, AppStateCollections.RegularLow, keys.PatchMacKey, 1));
+
+        var requestedKeys = new List<byte[]>();
+        await using var coordinator = new SyncdCoordinator(
+            backend,
+            http,
+            (_, _) => new ValueTask<Node>(BuildSyncResponse(AppStateCollections.RegularLow, false, patches: [patch])),
+            coexOptions: new SyncdCoexOptions(BatchedOrphanApply: true),
+            onMissingSyncKeys: (missingIds, _) =>
+            {
+                requestedKeys.AddRange(missingIds);
+                return Task.CompletedTask;
+            });
+
+        // First sync buffers orphan patch and notifies missing key once.
+        IReadOnlyList<DecodedAppStateMutation> first = await coordinator.SyncCollectionAsync(AppStateCollections.RegularLow);
+        Assert.AreEqual(0, first.Count);
+        Assert.AreEqual(1, coordinator.PendingOrphanCount);
+        Assert.AreEqual(1, requestedKeys.Count);
+        CollectionAssert.AreEqual(KeyId, requestedKeys[0]);
+
+        // Repeated sync with same missing key does not duplicate key request.
+        await coordinator.SyncCollectionAsync(AppStateCollections.RegularLow);
+        Assert.AreEqual(1, requestedKeys.Count);
+
+        // Save key and flush orphans -> patch applies cleanly.
+        await backend.AppSync.SaveSyncKeyAsync(KeyId, MasterKey);
+        int flushed = await coordinator.FlushOrphanPatchesAsync();
+        Assert.AreEqual(1, flushed);
+        Assert.AreEqual(0, coordinator.PendingOrphanCount);
+        var (ver, _) = await backend.AppSync.GetCollectionStateAsync(AppStateCollections.RegularLow);
+        Assert.AreEqual(1UL, ver);
+    }
+
+    [TestMethod]
+    public async Task SyncCollectionAsync_ResourceLimitError_FailsImmediatelyWithoutBurningPages()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        var http = new MockCdnHttpClient();
+        int iqCalls = 0;
+
+        await using var coordinator = new SyncdCoordinator(
+            backend,
+            http,
+            (_, _) =>
+            {
+                iqCalls++;
+                var errCol = new Node(
+                    "collection",
+                    new Dictionary<string, NodeValue>
+                    {
+                        ["name"] = AppStateCollections.RegularLow,
+                        ["type"] = "error"
+                    },
+                    new Node[]
+                    {
+                        new("error", new Dictionary<string, NodeValue> { ["code"] = "419", ["text"] = "resource-limit" })
+                    });
+                return new ValueTask<Node>(new Node("iq", new Dictionary<string, NodeValue> { ["type"] = "result" }, new Node[]
+                {
+                    new("sync", new Node[] { errCol })
+                }));
+            });
+
+        await Assert.ThrowsExceptionAsync<AppStateException>(() =>
+            coordinator.SyncCollectionAsync(AppStateCollections.RegularLow));
+        Assert.AreEqual(1, iqCalls);
+    }
+
+    [TestMethod]
+    public async Task SyncCollectionAsync_OutOfOrderPatches_SortsByVersionAndApplies_AndDuplicateVersionThrows()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.AppSync.SaveSyncKeyAsync(KeyId, MasterKey);
+        var keys = AppStateKeys.Expand(MasterKey);
+        var http = new MockCdnHttpClient();
+
+        // Build patch v1 and v2 sequentially
+        byte[] idx1 = Encoding.UTF8.GetBytes("[\"pin_v1\",\"111@s.whatsapp.net\"]");
+        var (mut1, valMac1) = AppStateMutationCodec.EncodeRecord(
+            SyncdMutation.Types.SyncdOperation.Set,
+            idx1,
+            new SyncActionValue { Timestamp = 100, PinAction = new SyncActionValue.Types.PinAction { Pinned = true } },
+            keys,
+            KeyId,
+            Enumerable.Repeat((byte)0x11, 16).ToArray());
+        byte[] hash1 = LtHash.SubtractThenAdd(LtHash.CreateEmpty(), subtractItems: null, addItems: [valMac1]);
+        var patch1 = new SyncdPatch
+        {
+            Version = new SyncdVersion { Version = 1 },
+            SnapshotMac = ByteString.CopyFrom(AppStateHasher.GenerateSnapshotMac(hash1, 1, AppStateCollections.RegularLow, keys.SnapshotMacKey)),
+            KeyId = new KeyId { Id = ByteString.CopyFrom(KeyId) }
+        };
+        patch1.Mutations.Add(mut1);
+        patch1.PatchMac = ByteString.CopyFrom(AppStateHasher.GeneratePatchMac(patch1, AppStateCollections.RegularLow, keys.PatchMacKey, 1));
+
+        byte[] idx2 = Encoding.UTF8.GetBytes("[\"pin_v1\",\"222@s.whatsapp.net\"]");
+        var (mut2, valMac2) = AppStateMutationCodec.EncodeRecord(
+            SyncdMutation.Types.SyncdOperation.Set,
+            idx2,
+            new SyncActionValue { Timestamp = 200, PinAction = new SyncActionValue.Types.PinAction { Pinned = true } },
+            keys,
+            KeyId,
+            Enumerable.Repeat((byte)0x22, 16).ToArray());
+        byte[] hash2 = LtHash.SubtractThenAdd(hash1, subtractItems: null, addItems: [valMac2]);
+        var patch2 = new SyncdPatch
+        {
+            Version = new SyncdVersion { Version = 2 },
+            SnapshotMac = ByteString.CopyFrom(AppStateHasher.GenerateSnapshotMac(hash2, 2, AppStateCollections.RegularLow, keys.SnapshotMacKey)),
+            KeyId = new KeyId { Id = ByteString.CopyFrom(KeyId) }
+        };
+        patch2.Mutations.Add(mut2);
+        patch2.PatchMac = ByteString.CopyFrom(AppStateHasher.GeneratePatchMac(patch2, AppStateCollections.RegularLow, keys.PatchMacKey, 2));
+
+        // Return [patch2, patch1] out of order
+        await using var coordinator = new SyncdCoordinator(
+            backend,
+            http,
+            (_, _) => new ValueTask<Node>(BuildSyncResponse(AppStateCollections.RegularLow, false, patches: [patch2, patch1])));
+
+        IReadOnlyList<DecodedAppStateMutation> applied = await coordinator.SyncCollectionAsync(AppStateCollections.RegularLow);
+        Assert.AreEqual(2, applied.Count);
+        var (ver, _) = await backend.AppSync.GetCollectionStateAsync(AppStateCollections.RegularLow);
+        Assert.AreEqual(2UL, ver);
+
+        // Duplicate patch version throws PatchVersionMismatch
+        await using var dupCoordinator = new SyncdCoordinator(
+            backend,
+            http,
+            (_, _) => new ValueTask<Node>(BuildSyncResponse(AppStateCollections.RegularLow, false, patches: [patch2, patch2])));
+        var ex = await Assert.ThrowsExceptionAsync<AppStateException>(() =>
+            dupCoordinator.SyncCollectionAsync(AppStateCollections.RegularLow));
+        Assert.AreEqual(AppStateErrorKind.PatchVersionMismatch, ex.Kind);
     }
 
     private static Node BuildSyncResponse(

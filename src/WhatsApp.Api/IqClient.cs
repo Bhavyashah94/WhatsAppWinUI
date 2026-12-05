@@ -14,6 +14,7 @@ public sealed class IqException : Exception
     public int? ErrorCode { get; }
     public string? ErrorText { get; }
     public string? ErrorType { get; }
+    public int? ErrorBackoff { get; }
     public string? UnexpectedResponseType { get; }
     public Node? ResponseStanza { get; }
 
@@ -23,13 +24,15 @@ public sealed class IqException : Exception
         string? errorText,
         string? errorType,
         Node? responseStanza,
-        string? unexpectedResponseType = null)
+        string? unexpectedResponseType = null,
+        int? errorBackoff = null)
         : base(BuildMessage(requestId, errorCode, errorText, unexpectedResponseType))
     {
         RequestId = requestId;
         ErrorCode = errorCode;
         ErrorText = errorText;
         ErrorType = errorType;
+        ErrorBackoff = errorBackoff;
         ResponseStanza = responseStanza;
         UnexpectedResponseType = unexpectedResponseType;
     }
@@ -94,6 +97,8 @@ public sealed class IqClient
             throw new OperationCanceledException("IQ client is closed because the session ended.", closed);
         }
 
+        ct.ThrowIfCancellationRequested();
+
         string? id = iqNode.GetAttr("id");
         Node nodeToSend = iqNode;
         if (string.IsNullOrWhiteSpace(id))
@@ -145,17 +150,16 @@ public sealed class IqClient
             }
 
             // Register before wire write so immediate responses cannot arrive before the waiter exists.
-            await _socket.SendNodeAsync(nodeToSend, effectiveToken).ConfigureAwait(false);
-
             try
             {
+                await _socket.SendNodeAsync(nodeToSend, effectiveToken).ConfigureAwait(false);
                 return await waiter.Tcs.Task.ConfigureAwait(false);
             }
-            catch (TaskCanceledException) when (timeoutCts is { IsCancellationRequested: true } && !ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (timeoutCts is { IsCancellationRequested: true } && !ct.IsCancellationRequested)
             {
                 throw new TimeoutException($"IQ '{id}' timed out after {effectiveTimeout.TotalSeconds:0.###}s.");
             }
-            catch (TaskCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw new OperationCanceledException(ct);
             }
@@ -216,7 +220,12 @@ public sealed class IqClient
             }
             string? text = errorNode?.GetAttr("text");
             string? errType = errorNode?.GetAttr("type");
-            waiter.Tcs.TrySetException(new IqException(id, code, text, errType, node));
+            int? backoff = null;
+            if (int.TryParse(errorNode?.GetAttr("backoff"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedBackoff))
+            {
+                backoff = parsedBackoff;
+            }
+            waiter.Tcs.TrySetException(new IqException(id, code, text, errType, node, errorBackoff: backoff));
             return true;
         }
 

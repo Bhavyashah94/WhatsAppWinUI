@@ -1,5 +1,7 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
+using WhatsApp.Protocol.Abstractions;
 using WhatsApp.Protocol.AppState;
 using WhatsApp.Protocol.HistorySync;
 
@@ -221,6 +223,153 @@ public sealed class SqliteAppSyncAndProtocolTests
 
             // Device 2's row must remain intact
             Assert.IsNotNull(await dev2.MsgSecrets.GetMsgSecretAsync("MSG_EXPIRED"));
+        }
+        finally
+        {
+            CleanupDbFiles(dbPath);
+        }
+    }
+
+    [TestMethod]
+    public async Task AppSync_GetLatestSyncKeyId_SelectsMaxEpochThenMinDeviceIdRegardlessOfInsertOrder()
+    {
+        string dbPath = CreateTempDbPath();
+        try
+        {
+            static byte[] MakeKeyId(ushort deviceId, uint epoch)
+            {
+                byte[] id = new byte[6];
+                BinaryPrimitives.WriteUInt16BigEndian(id.AsSpan(0, 2), deviceId);
+                BinaryPrimitives.WriteUInt32BigEndian(id.AsSpan(2, 4), epoch);
+                return id;
+            }
+
+            byte[] keyEpoch5Dev2 = MakeKeyId(deviceId: 2, epoch: 5);
+            byte[] keyEpoch5Dev1 = MakeKeyId(deviceId: 1, epoch: 5);
+            byte[] keyEpoch2Dev0 = MakeKeyId(deviceId: 0, epoch: 2);
+            byte[] keyData = RandomNumberGenerator.GetBytes(32);
+
+            await using var store = new SqliteBackend(dbPath);
+            Assert.IsNull(await store.AppSync.GetLatestSyncKeyIdAsync());
+
+            // Insert highest epoch first, then tie-break deviceId, then older epoch last.
+            await store.AppSync.SaveSyncKeyAsync(keyEpoch5Dev2, keyData);
+            await store.AppSync.SaveSyncKeyAsync(keyEpoch5Dev1, keyData);
+            await store.AppSync.SaveSyncKeyAsync(keyEpoch2Dev0, keyData);
+
+            // Non-32-byte key_data must still be ignored.
+            await store.AppSync.SaveSyncKeyAsync(MakeKeyId(deviceId: 0, epoch: 99), new byte[16]);
+
+            CollectionAssert.AreEqual(keyEpoch5Dev1, await store.AppSync.GetLatestSyncKeyIdAsync());
+        }
+        finally
+        {
+            CleanupDbFiles(dbPath);
+        }
+    }
+
+    [TestMethod]
+    public async Task AppSync_CollectionMetadata_And_CommitSnapshot_PreserveEachOther()
+    {
+        string dbPath = CreateTempDbPath();
+        try
+        {
+            byte[] snapHash = Enumerable.Repeat((byte)0x55, 128).ToArray();
+            byte[] oldIdx = Enumerable.Repeat((byte)0x11, 32).ToArray();
+            byte[] oldVal = Enumerable.Repeat((byte)0x12, 32).ToArray();
+            byte[] snapIdx = Enumerable.Repeat((byte)0x21, 32).ToArray();
+            byte[] snapVal = Enumerable.Repeat((byte)0x22, 32).ToArray();
+
+            await using var store = new SqliteBackend(dbPath);
+            Assert.IsNull(await store.AppSync.GetCollectionMetadataAsync(AppStateCollections.Regular));
+
+            await store.AppSync.CommitPatchAsync(AppStateCollections.Regular, 1, new byte[128], [(oldIdx, oldVal)], []);
+            await store.AppSync.SaveCollectionMetadataAsync(
+                AppStateCollections.Regular,
+                new AppSyncCollectionMetadata("blocked", 1_700_000_000_000L, true));
+
+            await store.AppSync.CommitSnapshotAsync(AppStateCollections.Regular, 4, snapHash, [(snapIdx, snapVal)]);
+
+            var (ver, ltHash) = await store.AppSync.GetCollectionStateAsync(AppStateCollections.Regular);
+            Assert.AreEqual(4UL, ver);
+            CollectionAssert.AreEqual(snapHash, ltHash);
+            Assert.IsNull(await store.AppSync.GetMutationMacAsync(AppStateCollections.Regular, oldIdx));
+            CollectionAssert.AreEqual(snapVal, await store.AppSync.GetMutationMacAsync(AppStateCollections.Regular, snapIdx));
+
+            var meta = await store.AppSync.GetCollectionMetadataAsync(AppStateCollections.Regular);
+            Assert.IsNotNull(meta);
+            Assert.AreEqual("blocked", meta.State);
+            Assert.AreEqual(1_700_000_000_000L, meta.FiniteFailureStartTimeMs);
+            Assert.IsTrue(meta.IsMacMismatchFatal);
+        }
+        finally
+        {
+            CleanupDbFiles(dbPath);
+        }
+    }
+
+    [TestMethod]
+    public async Task ProtocolStore_TcTokenTimestampGuard_DeviceListMetadata_And_RetryStores()
+    {
+        string dbPath = CreateTempDbPath();
+        try
+        {
+            await using var store = new SqliteBackend(dbPath, deviceId: 1);
+
+            // TcToken: newer timestamp overwrites older; stale out-of-order timestamp does NOT overwrite newer.
+            byte[] olderToken = [1, 1, 1];
+            byte[] newerToken = [2, 2, 2];
+            byte[] staleToken = [3, 3, 3];
+            await store.Protocol.StoreTcTokenAsync("100000000000101@lid", olderToken, timestamp: 1_700_000_000);
+            await store.Protocol.StoreTcTokenAsync("100000000000101@lid", newerToken, timestamp: 1_700_000_100);
+            await store.Protocol.StoreTcTokenAsync("100000000000101@lid", staleToken, timestamp: 1_700_000_050);
+            CollectionAssert.AreEqual(newerToken, await store.Protocol.GetTcTokenAsync("100000000000101@lid"));
+
+            // DeviceListRecord: preserves ADV metadata when SaveDeviceListAsync updates only DeviceIds, and deletes cleanly.
+            var fullRecord = new DeviceListRecord(
+                DeviceIds: [0u, 1u],
+                RawId: 0x8000_0001u,
+                Timestamp: 1_700_000_200L,
+                ValidIndexes: [0u, 1u],
+                CurrentIndex: 1u,
+                ExpectedTs: 1_700_000_300L,
+                AdvAccountType: "hosted");
+            await store.Protocol.SaveDeviceListRecordAsync("15550100101@s.whatsapp.net", fullRecord);
+            await store.Protocol.SaveDeviceListAsync("15550100101@s.whatsapp.net", [0u, 1u, 2u]);
+
+            var loadedRecord = await store.Protocol.GetDeviceListRecordAsync("15550100101@s.whatsapp.net");
+            Assert.IsNotNull(loadedRecord);
+            CollectionAssert.AreEqual(new uint[] { 0u, 1u, 2u }, loadedRecord.DeviceIds.ToArray());
+            Assert.AreEqual(0x8000_0001u, loadedRecord.RawId);
+            Assert.AreEqual(1_700_000_200L, loadedRecord.Timestamp);
+            CollectionAssert.AreEqual(new uint[] { 0u, 1u }, loadedRecord.ValidIndexes!.ToArray());
+            Assert.AreEqual(1u, loadedRecord.CurrentIndex);
+            Assert.AreEqual(1_700_000_300L, loadedRecord.ExpectedTs);
+            Assert.AreEqual("hosted", loadedRecord.AdvAccountType);
+
+            await store.Protocol.DeleteDeviceListAsync("15550100101@s.whatsapp.net");
+            Assert.IsNull(await store.Protocol.GetDeviceListRecordAsync("15550100101@s.whatsapp.net"));
+
+            // Inbound retry counts: increment and clear.
+            Assert.AreEqual(1, await store.Protocol.IncrementInboundRetryCountAsync("chat@g.us", "MSG_1"));
+            Assert.AreEqual(2, await store.Protocol.IncrementInboundRetryCountAsync("chat@g.us", "MSG_1"));
+            await store.Protocol.ClearInboundRetryCountAsync("chat@g.us", "MSG_1");
+            Assert.AreEqual(1, await store.Protocol.IncrementInboundRetryCountAsync("chat@g.us", "MSG_1"));
+
+            // Outbound retry cache: save, get, and prune expired.
+            await store.Protocol.SaveOutboundRetryAsync(new OutboundRetryEntry(
+                "OUT_OLD", "15550100101@s.whatsapp.net", "text", null, false, [10, 20], "pn", ["15550100101"], 1_000L));
+            await store.Protocol.SaveOutboundRetryAsync(new OutboundRetryEntry(
+                "OUT_NEW", "15550100101@s.whatsapp.net", "media", "image", true, [30, 40], "lid", ["100000000000101"], 2_000L));
+
+            await store.Protocol.PruneExpiredOutboundRetriesAsync(cutoffUnixSeconds: 1_500L);
+            Assert.IsNull(await store.Protocol.GetOutboundRetryAsync("OUT_OLD"));
+            var outNew = await store.Protocol.GetOutboundRetryAsync("OUT_NEW");
+            Assert.IsNotNull(outNew);
+            Assert.AreEqual("media", outNew.StanzaType);
+            Assert.AreEqual("image", outNew.MediaType);
+            Assert.IsTrue(outNew.HideDecryptFail);
+            CollectionAssert.AreEqual(new byte[] { 30, 40 }, outNew.UnpaddedProtobufBytes);
         }
         finally
         {

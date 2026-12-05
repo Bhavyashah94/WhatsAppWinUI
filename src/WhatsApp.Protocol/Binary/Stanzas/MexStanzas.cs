@@ -231,7 +231,7 @@ public static class MexStanzas
 
     public static readonly MexDoc BizQueryOrder = new(
         "WAWebBizQueryOrderJobQuery",
-        "26593811266898374");
+        "40795156080097952");
 
     public static readonly MexDoc BizCreateOrder = new(
         "WAWebBizCreateOrderJobMutation",
@@ -256,7 +256,7 @@ public static class MexStanzas
 
     public static readonly MexDoc FetchGroupInfoIncludBots = new(
         "WAWebMexFetchGroupInfoIncludBotsJobQuery",
-        "28713479051667101");
+        "29271059362564039");
 
     // ─── Phase 9D: WhatsApp Flows (Galaxy Extensions) ─────────────────────
     public static readonly MexDoc ExtensionsGetFlowData = new(

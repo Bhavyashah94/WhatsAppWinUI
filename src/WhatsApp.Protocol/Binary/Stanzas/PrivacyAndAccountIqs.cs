@@ -188,7 +188,7 @@ public static class PrivacyProtocol
         {
             ["name"] = category.ToWireString(),
             ["value"] = PrivacyValue.ContactBlacklist.ToWireString(),
-            ["dhash"] = dhash ?? string.Empty
+            ["dhash"] = string.IsNullOrEmpty(dhash) ? "none" : dhash
         };
 
         var privacyNode = new Node(
@@ -227,8 +227,15 @@ public static class PrivacyProtocol
     public static SetPrivacyResult ParseSetPrivacyResponse(Node response)
     {
         ArgumentNullException.ThrowIfNull(response);
-        string? dhash = response.GetChild("privacy")?.GetChild("category")?.GetAttr("dhash");
-        return new SetPrivacyResult(dhash);
+        Node? category = response.GetChild("privacy")?.GetChild("category");
+        if (string.Equals(category?.GetAttr("value"), "error", StringComparison.Ordinal))
+        {
+            Node? err = category?.GetChild("error");
+            string? code = err?.GetAttr("code");
+            string? text = err?.GetAttr("text");
+            throw new InvalidDataException($"Privacy category update failed (code={code ?? "unknown"}, text={text ?? "unknown"}).");
+        }
+        return new SetPrivacyResult(category?.GetAttr("dhash"));
     }
 
     public static Node BuildSetDefaultDisappearingMode(string iqId, uint durationSeconds) =>
@@ -247,17 +254,24 @@ public static class DeviceManagementIq
 {
     public const string Xmlns = "md";
 
-    public static Node BuildRemoveCompanionDevice(string iqId, Jid deviceJid, string reason = "user_initiated") =>
-        StanzaBuilder.Iq(
+    public static Node BuildRemoveCompanionDevice(string iqId, Jid deviceJid, string reason = "user_initiated", string? trigger = null)
+    {
+        var attrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal)
+        {
+            ["jid"] = deviceJid,
+            ["reason"] = reason
+        };
+        if (!string.IsNullOrEmpty(trigger))
+        {
+            attrs["trigger"] = trigger;
+        }
+        return StanzaBuilder.Iq(
             iqId,
             "set",
             Xmlns,
             StanzaBuilder.ServerPn,
-            new Node("remove-companion-device", new Dictionary<string, NodeValue>(StringComparer.Ordinal)
-            {
-                ["jid"] = deviceJid,
-                ["reason"] = reason
-            }));
+            new Node("remove-companion-device", attrs));
+    }
 }
 
 public enum SpamFlow
@@ -342,12 +356,13 @@ public static class SpamReportIq
     public static SpamReportResult ParseReportSpamResponse(Node response)
     {
         ArgumentNullException.ThrowIfNull(response);
-        string? reportId = response.GetChild("report_id")?.Content switch
-        {
-            NodeContent.StringContent sc => sc.Text,
-            NodeContent.BytesContent bc => Encoding.UTF8.GetString(bc.Bytes),
-            _ => null
-        };
+        string? reportId = response.GetChild("report")?.GetAttr("id")
+            ?? response.GetChild("report_id")?.Content switch
+            {
+                NodeContent.StringContent sc => sc.Text,
+                NodeContent.BytesContent bc => Encoding.UTF8.GetString(bc.Bytes),
+                _ => null
+            };
         return new SpamReportResult(reportId);
     }
 }

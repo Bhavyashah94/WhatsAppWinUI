@@ -153,4 +153,46 @@ public sealed class SqliteSignalStoreTests
             CleanupDbFiles(dbPath);
         }
     }
+
+    [TestMethod]
+    public async Task DeleteSessionsByUser_And_SenderKeyDevices_WorkAndEscapeLikeWildcards()
+    {
+        string dbPath = CreateTempDbPath();
+        try
+        {
+            await using var backend = new SqliteBackend(dbPath, deviceId: 1);
+
+            var aliceId = Curve25519.GenerateKeyPair();
+            var bobId = Curve25519.GenerateKeyPair();
+            var bobSpk = PreKeyManager.CreateSignedPreKey(11, bobId);
+            var bobBundle = new PreKeyBundle(1111, 0, bobSpk.Id, bobSpk.KeyPair.PublicKey, bobSpk.Signature, bobId.PublicKey);
+            var session = SignalCipher.InitiateSession(bobBundle, aliceId, localRegistrationId: 2222);
+
+            await backend.Signal.SaveSessionAsync("user_1:0@s.whatsapp.net", session);
+            await backend.Signal.SaveSessionAsync("user_1.0", session);
+            await backend.Signal.SaveSessionAsync("userA1:0@s.whatsapp.net", session);
+
+            await backend.Signal.DeleteSessionsByUserAsync("user_1");
+            Assert.IsNull(await backend.Signal.GetSessionAsync("user_1:0@s.whatsapp.net"));
+            Assert.IsNull(await backend.Signal.GetSessionAsync("user_1.0"));
+            Assert.IsNotNull(await backend.Signal.GetSessionAsync("userA1:0@s.whatsapp.net"));
+
+            string groupJid = "120363000000000101@g.us";
+            await backend.Signal.MarkSenderKeyDistributedAsync(groupJid, ["user_1:0@s.whatsapp.net", "user_1:1@s.whatsapp.net", "userA1:0@s.whatsapp.net"]);
+            var distributed = await backend.Signal.GetSenderKeyDistributedDevicesAsync(groupJid);
+            Assert.AreEqual(3, distributed.Count);
+
+            await backend.Signal.ClearSenderKeyDistributedAsync(groupJid, "user_1");
+            distributed = await backend.Signal.GetSenderKeyDistributedDevicesAsync(groupJid);
+            Assert.AreEqual(1, distributed.Count);
+            Assert.IsTrue(distributed.Contains("userA1:0@s.whatsapp.net"));
+
+            await backend.Signal.ClearSenderKeyDistributedAsync(groupJid);
+            Assert.AreEqual(0, (await backend.Signal.GetSenderKeyDistributedDevicesAsync(groupJid)).Count);
+        }
+        finally
+        {
+            CleanupDbFiles(dbPath);
+        }
+    }
 }

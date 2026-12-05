@@ -420,6 +420,13 @@ public sealed class PairingCryptoTests
         var (signedBytes, keyIndex) = PairingCrypto.VerifyAndSignDeviceIdentity(state, parsed.DeviceIdentityBytes);
         Assert.AreEqual(5u, keyIndex);
         Assert.IsTrue(PairingCrypto.ValidateSignedDeviceIdentity(signedBytes, state.IdentityKey.PublicKey));
+
+        byte[] wireBytes = PairingCrypto.StripAccountSignatureKey(signedBytes);
+        var wireIdentity = ADVSignedDeviceIdentity.Parser.ParseFrom(wireBytes);
+        Assert.IsFalse(wireIdentity.HasAccountSignatureKey);
+        Assert.IsTrue(wireIdentity.HasDetails);
+        Assert.IsTrue(wireIdentity.HasAccountSignature);
+        Assert.IsTrue(wireIdentity.HasDeviceSignature);
     }
 
     [TestMethod]

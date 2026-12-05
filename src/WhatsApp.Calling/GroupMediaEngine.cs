@@ -281,14 +281,14 @@ public sealed class GroupMediaSession
         {
             RtpKeys = SrtpCipher.DeriveE2eRtpKeys(epochKey32, ParticipantId);
             RtcpKeys = SrtpCipher.DeriveE2eRtcpKeys(epochKey32, ParticipantId);
-            Sframe = enableSframe ? SframeSession.TryCreate(epochKey32, selfParticipantId, ParticipantId) : null;
+            // Group SFrame is sender-keyed: receivers decrypt using the sender's participant key.
+            Sframe = enableSframe ? SframeSession.TryCreate(epochKey32, ParticipantId, selfParticipantId) : null;
         }
     }
 
     private readonly string _callId;
     private readonly Jid _callCreator;
     private readonly string _selfParticipantId;
-    private readonly Jid _selfDevice;
     private readonly int _warpMiTagLen;
     private readonly bool _enableSframe;
 
@@ -300,7 +300,7 @@ public sealed class GroupMediaSession
     private (uint Tx, byte[] Key)? _installedEpoch;
     private SrtpKeys? _txRtpKeys;
     private SrtpKeys? _txRtcpKeys;
-    private readonly Dictionary<string, SframeSession> _txSframePerPeer = new(StringComparer.Ordinal);
+    private SframeSession? _txSframe;
     private readonly SendRocTracker _txAudioRoc = new();
     private readonly SendRocTracker _txVideoRoc = new();
     private readonly SendRocTracker _txScreenShareRoc = new();
@@ -327,7 +327,6 @@ public sealed class GroupMediaSession
 
         _callId = callId;
         _callCreator = callCreator;
-        _selfDevice = selfDeviceLid;
         _selfParticipantId = CallCrypto.FormatParticipantId(selfDeviceLid.ToString());
         _warpMiTagLen = warpMiTagLen;
         _enableSframe = enableSframe;
@@ -357,8 +356,8 @@ public sealed class GroupMediaSession
             if (!p.IsConnected) continue;
             foreach (GroupCallDevice dev in p.Devices)
             {
-                if (dev.Jid == _selfDevice) continue;
                 string pidStr = CallCrypto.FormatParticipantId(dev.Jid.ToString());
+                if (string.Equals(pidStr, _selfParticipantId, StringComparison.Ordinal)) continue;
 
                 ParticipantReceiver rec;
                 if (_receivers.TryGetValue(pidStr, out ParticipantReceiver? existing) && existing.Pid == dev.Pid)
@@ -443,14 +442,13 @@ public sealed class GroupMediaSession
 
     public byte[]? ProtectAudioPacket(AudioFrame frame)
     {
+        ArgumentNullException.ThrowIfNull(frame);
         if (_txRtpKeys is null) return null;
 
         byte[] payload = frame.EncodedPayload;
-        if (_enableSframe && _txSframePerPeer.Count > 0)
+        if (_enableSframe && _txSframe is not null)
         {
-            // Group SFrame encrypts using own participant key (identical cipher output per sender)
-            SframeSession sender = _txSframePerPeer.Values.First();
-            payload = sender.Encrypt(payload);
+            payload = _txSframe.Encrypt(payload);
         }
 
         uint? ext = frame.IsDtx ? RtpRtcpCodec.WhatsAppDtxExtensionWord : null;
@@ -461,15 +459,16 @@ public sealed class GroupMediaSession
 
     public byte[]? ProtectVideoPacket(VideoFrame frame, bool screenShare = false)
     {
+        ArgumentNullException.ThrowIfNull(frame);
         if (_txRtpKeys is null) return null;
 
         RtpStream stream = screenShare ? _txScreenShareStream : _txVideoStream;
         SendRocTracker roc = screenShare ? _txScreenShareRoc : _txVideoRoc;
 
         byte[] payload = frame.AnnexBOrAccessUnit;
-        if (_enableSframe && _txSframePerPeer.Count > 0)
+        if (_enableSframe && _txSframe is not null)
         {
-            payload = _txSframePerPeer.Values.First().Encrypt(payload);
+            payload = _txSframe.Encrypt(payload);
         }
 
         RtpHeader hdr = stream.NextVideoPacket(frame.IsKeyframe, frame.Timestamp90k, marker: true);
@@ -568,19 +567,13 @@ public sealed class GroupMediaSession
         _installedEpoch = (transactionId, epochKey32);
         _txRtpKeys = SrtpCipher.DeriveE2eRtpKeys(epochKey32, _selfParticipantId);
         _txRtcpKeys = SrtpCipher.DeriveE2eRtcpKeys(epochKey32, _selfParticipantId);
-        _txSframePerPeer.Clear();
+        _txSframe = _enableSframe
+            ? SframeSession.TryCreate(epochKey32, _selfParticipantId, _selfParticipantId)
+            : null;
 
         foreach (ParticipantReceiver rec in _receivers.Values)
         {
             rec.InstallKeys(epochKey32, _selfParticipantId, _enableSframe);
-            if (_enableSframe && SframeSession.TryCreate(epochKey32, _selfParticipantId, rec.ParticipantId) is { } sf)
-            {
-                _txSframePerPeer[rec.ParticipantId] = sf;
-            }
-        }
-        if (_enableSframe && _txSframePerPeer.Count == 0 && SframeSession.TryCreate(epochKey32, _selfParticipantId, _selfParticipantId) is { } selfSf)
-        {
-            _txSframePerPeer[_selfParticipantId] = selfSf;
         }
     }
 

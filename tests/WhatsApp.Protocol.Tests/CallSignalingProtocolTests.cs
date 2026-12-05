@@ -87,10 +87,28 @@ public sealed class CallSignalingProtocolTests
         Assert.AreEqual(CapabilityBit.Clear, CallStanzas.QueryCapabilityBit(null, CallStanzas.CapabilityOffer, CallStanzas.MlowCapabilityIndex));
         Assert.AreEqual(CapabilityBit.Clear, CallStanzas.QueryCapabilityBit(1, [0x01, 0x05, 0xFF], CallStanzas.MlowCapabilityIndex)); // truncated length
         Assert.AreEqual(CapabilityBit.Clear, CallStanzas.QueryCapabilityBit(1, [0x00, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], CallStanzas.MlowCapabilityIndex)); // embedded version 0
+        Assert.AreEqual(CapabilityBit.Clear, CallStanzas.QueryCapabilityBit(1, [0x01, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 256)); // index >= 256 must not wrap mod 32 bytes
 
         Assert.IsTrue(CallStanzas.MlowAfterPeerCapability(true, CapabilityBit.Unknown));
         Assert.IsTrue(CallStanzas.MlowAfterPeerCapability(true, CapabilityBit.Set));
         Assert.IsFalse(CallStanzas.MlowAfterPeerCapability(true, CapabilityBit.Clear));
+
+        Node offerWithChildNotify = new("call", new Dictionary<string, NodeValue>
+        {
+            ["from"] = Jid.PnDevice("15552220000", 0),
+            ["id"] = "stanza-notify-1"
+        }, new[]
+        {
+            new Node("offer", new Dictionary<string, NodeValue>
+            {
+                ["call-id"] = "CALL-NOTIFY-1",
+                ["call-creator"] = Jid.Lid("100000000000001"),
+                ["notify"] = "Alice"
+            })
+        });
+        IncomingCallStanza? parsedNotify = CallStanzas.ParseIncomingCall(offerWithChildNotify);
+        Assert.IsNotNull(parsedNotify);
+        Assert.AreEqual("Alice", parsedNotify.Notify);
     }
 
     [TestMethod]
@@ -147,6 +165,18 @@ public sealed class CallSignalingProtocolTests
         Assert.AreEqual((ushort)3478, parsed.Candidates[0].Endpoint.Addresses[0].Port);
         Assert.IsNotNull(parsed.Candidates[0].Endpoint.Addresses[1].Ipv6);
         Assert.AreEqual(24u, parsed.Candidates[0].Endpoint.C2rRttMs);
+        Assert.IsTrue(parsed.Candidates[0].Endpoint.IsFna);
+
+        // Canonical WAWebVoipGatingUtils uses `is_fna` attribute on <te2>, including when merged across <te2> nodes
+        Node isFnaRelay = new("relay", new[]
+        {
+            new Node("te2", new Dictionary<string, NodeValue> { ["relay_id"] = "9", ["token_id"] = "0", ["auth_token_id"] = "0" }, ipv4Te2),
+            new Node("te2", new Dictionary<string, NodeValue> { ["relay_id"] = "9", ["token_id"] = "0", ["auth_token_id"] = "0", ["is_fna"] = "1" }, ipv6Te2)
+        });
+        RelayData? parsedIsFna = RelayParser.ParseRelayData(isFnaRelay);
+        Assert.IsNotNull(parsedIsFna);
+        Assert.AreEqual(1, parsedIsFna.Candidates.Count);
+        Assert.IsTrue(parsedIsFna.Candidates[0].Endpoint.IsFna);
 
         // Conflicting token_id for same (relay_id, kind) is rejected
         Node badRelay = new("relay", new[]
@@ -192,6 +222,48 @@ public sealed class CallSignalingProtocolTests
             "Weekly Sync");
         Assert.AreEqual("text", MessageStanzas.ClassifyStanzaType(sched));
         Assert.AreEqual("Weekly Sync", sched.ScheduledCallCreationMessage.Title);
+
+        Message schedEvt = RichMessageBuilders.BuildScheduledCallEvent(
+            1710050000000L,
+            Message.Types.ScheduledCallCreationMessage.Types.CallType.Video,
+            "Weekly Sync Event",
+            "https://call.whatsapp.com/video/abc");
+        Assert.AreEqual("event", MessageStanzas.ClassifyStanzaType(schedEvt));
+        Assert.AreEqual("creation", MessageStanzas.InferMetaNode(schedEvt)?.GetAttr("event_type"));
+        Assert.IsTrue(schedEvt.EventMessage.IsScheduleCall);
+        Assert.IsFalse(schedEvt.EventMessage.IsCanceled);
+        Assert.AreEqual(1710050000L, schedEvt.EventMessage.StartTime);
+        Assert.AreEqual(32, schedEvt.MessageContextInfo.MessageSecret.Length);
+
+        var cancelEvtKey = new MessageKey { Id = "SCHED-EVT-1", RemoteJid = "123@g.us", FromMe = true };
+        var cancelEvtBody = new Message.Types.EventMessage
+        {
+            Name = "Weekly Sync Event",
+            StartTime = 1710050000L,
+            IsScheduleCall = true,
+            IsCanceled = true,
+            ExtraGuestsAllowed = true
+        };
+        Message evtEdit = RichMessageBuilders.BuildEventEdit(
+            cancelEvtKey,
+            cancelEvtBody,
+            1710050001000L,
+            schedEvt.MessageContextInfo.MessageSecret.Span,
+            "100000000000001@lid",
+            "100000000000001@lid");
+        Assert.AreEqual("event", MessageStanzas.ClassifyStanzaType(evtEdit));
+        Assert.AreEqual("edit", MessageStanzas.InferMetaNode(evtEdit)?.GetAttr("event_type"));
+        Assert.IsTrue(MessageStanzas.ShouldHideDecryptFail(evtEdit));
+        Message decryptedEdit = WhatsApp.Protocol.Crypto.AddonEncryption.DecryptSecretMessage(
+            evtEdit.SecretEncryptedMessage.EncPayload.Span,
+            evtEdit.SecretEncryptedMessage.EncIv.Span,
+            schedEvt.MessageContextInfo.MessageSecret.Span,
+            "SCHED-EVT-1",
+            "100000000000001@lid",
+            "100000000000001@lid",
+            WhatsApp.Protocol.Crypto.AddonModificationType.EventEdit);
+        Assert.IsTrue(decryptedEdit.ProtocolMessage.EditedMessage.EventMessage.IsCanceled);
+        Assert.IsTrue(decryptedEdit.ProtocolMessage.EditedMessage.EventMessage.IsScheduleCall);
 
         Message cancel = RichMessageBuilders.BuildScheduledCallEdit(
             new MessageKey { Id = "SCHED-1", RemoteJid = "123@g.us", FromMe = true },

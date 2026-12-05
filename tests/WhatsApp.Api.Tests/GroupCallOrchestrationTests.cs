@@ -158,7 +158,7 @@ public sealed class GroupCallOrchestrationTests
             })
         }));
         ActiveGroupCall aliceGrp = await startTask;
-        aliceGrp.Media.ApplyGroupUpdate(joined.Group!);
+        Assert.AreEqual(2u, aliceGrp.Media.RosterTransaction);
 
         Task<byte[]> rekeyTask = aliceCall.DistributeEpochKeyAsync("GRP-LINK-1", 2, [bobCreds.Lid.Value]);
         Node pkReq = await aliceWire.ReadClientNodeAsync();

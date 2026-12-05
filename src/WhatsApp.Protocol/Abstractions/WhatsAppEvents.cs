@@ -32,6 +32,12 @@ public sealed record LoggedOutEvent(bool OnConnect, int ReasonCode, string? Head
 public sealed record TemporaryBanEvent(int? SubCode, TimeSpan? Expire, string? Message, string? Url) : WhatsAppEvent;
 public sealed record ClientOutdatedEvent(string? Message) : WhatsAppEvent;
 public sealed record ConnectFailureEvent(int ReasonCode, string? Message) : WhatsAppEvent;
+public sealed record HistorySyncNotificationReceivedEvent(
+    global::Whatsapp.HistorySync.Types.HistorySyncType SyncType,
+    uint? ChunkOrder,
+    uint? Progress,
+    ulong FileLength,
+    bool IsInline) : WhatsAppEvent;
 public sealed record HistorySyncReceivedEvent(HistorySyncBatch Batch, string? PeerSessionId = null) : WhatsAppEvent;
 public sealed record MessageReceivedEvent(MessageRecord Message) : WhatsAppEvent;
 public sealed record ReceiptReceivedEvent(string ChatJid, string SenderJid, IReadOnlyList<string> MessageIds, string Type) : WhatsAppEvent;
@@ -128,7 +134,9 @@ public sealed record MediaRetryNotificationEvent(
 public sealed record PresenceUpdateEvent(
     string UserJid,
     bool Available,
-    long? LastSeenSeconds) : WhatsAppEvent;
+    long? LastSeenSeconds,
+    bool IsDenied = false,
+    int? GroupCount = null) : WhatsAppEvent;
 
 public sealed record ChatStateEvent(
     string ChatJid,

@@ -20,6 +20,9 @@ public sealed class StanzaHandlers
     public Func<Node, CancellationToken, ValueTask>? OnPresence { get; init; }
     public Func<Node, CancellationToken, ValueTask>? OnChatState { get; init; }
     public Func<Node, CancellationToken, ValueTask>? OnCall { get; init; }
+    public Func<Node, CancellationToken, ValueTask>? OnError { get; init; }
+    public Func<Node, CancellationToken, ValueTask>? OnStatus { get; init; }
+    public Func<Node, CancellationToken, ValueTask>? OnXmlStreamEnd { get; init; }
     public Func<Node, CancellationToken, ValueTask>? OnUnhandled { get; init; }
     public Action<long, Exception?>? OnClosed { get; init; }
 }
@@ -67,7 +70,8 @@ public sealed class StanzaRouter : IAsyncDisposable
             {
                 // Resolve IQ responses, message/call acks, and stream-level fatal stanzas on the read lane
                 // so a sequential handler awaiting SendIqAsync or SendMessageAsync cannot self-deadlock the router.
-                if (string.Equals(node.Tag, "iq", StringComparison.Ordinal) && _iqClient.TryResolve(node))
+                if (string.Equals(node.Tag, "iq", StringComparison.Ordinal) &&
+                    (_iqClient.TryResolve(node) || IsIqResponse(node)))
                 {
                     continue;
                 }
@@ -146,7 +150,7 @@ public sealed class StanzaRouter : IAsyncDisposable
         switch (node.Tag)
         {
             case "iq":
-                if (_iqClient.TryResolve(node))
+                if (_iqClient.TryResolve(node) || IsIqResponse(node))
                 {
                     return;
                 }
@@ -244,12 +248,43 @@ public sealed class StanzaRouter : IAsyncDisposable
                     return;
                 }
                 break;
+
+            case "error":
+                if (_handlers.OnError is { } onError)
+                {
+                    await onError(node, ct).ConfigureAwait(false);
+                    return;
+                }
+                break;
+
+            case "status":
+                if (_handlers.OnStatus is { } onStatus)
+                {
+                    await onStatus(node, ct).ConfigureAwait(false);
+                    return;
+                }
+                break;
+
+            case "xmlstreamend":
+                if (_handlers.OnXmlStreamEnd is { } onXmlStreamEnd)
+                {
+                    await onXmlStreamEnd(node, ct).ConfigureAwait(false);
+                }
+                return;
         }
 
         if (_handlers.OnUnhandled is { } onUnhandled)
         {
             await onUnhandled(node, ct).ConfigureAwait(false);
         }
+    }
+
+    private static bool IsIqResponse(Node node)
+    {
+        string? type = node.GetAttr("type");
+        return (string.Equals(type, "result", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(type, "error", StringComparison.OrdinalIgnoreCase)) &&
+               !string.IsNullOrEmpty(node.GetAttr("id"));
     }
 
     public async ValueTask DisposeAsync()

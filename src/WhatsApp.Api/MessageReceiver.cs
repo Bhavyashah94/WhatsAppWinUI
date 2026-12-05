@@ -27,6 +27,7 @@ public sealed class MessageReceiver
     private readonly HistorySyncCoordinator? _historySync;
     private readonly MediaTransferClient? _mediaTransfer;
     private readonly Func<CancellationToken, Task>? _onAppStateKeysSaved;
+    private readonly Action? _onPendingHistorySyncEnqueued;
     private readonly Func<WhatsAppEvent, ValueTask> _emitEvent;
     private readonly TimeProvider _timeProvider;
 
@@ -40,7 +41,8 @@ public sealed class MessageReceiver
         TimeProvider? timeProvider = null,
         HistorySyncCoordinator? historySync = null,
         MediaTransferClient? mediaTransfer = null,
-        Func<CancellationToken, Task>? onAppStateKeysSaved = null)
+        Func<CancellationToken, Task>? onAppStateKeysSaved = null,
+        Action? onPendingHistorySyncEnqueued = null)
     {
         _socket = socket ?? throw new ArgumentNullException(nameof(socket));
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
@@ -50,6 +52,7 @@ public sealed class MessageReceiver
         _historySync = historySync;
         _mediaTransfer = mediaTransfer;
         _onAppStateKeysSaved = onAppStateKeysSaved;
+        _onPendingHistorySyncEnqueued = onPendingHistorySyncEnqueued;
         _emitEvent = emitEvent ?? throw new ArgumentNullException(nameof(emitEvent));
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -159,26 +162,187 @@ public sealed class MessageReceiver
             return false;
         }
 
-        if (string.Equals(parsed.Type, ReceiptStanza.TypeRetry, StringComparison.Ordinal))
+        if (string.Equals(parsed.Type, ReceiptStanza.TypeRetry, StringComparison.Ordinal)
+            || string.Equals(parsed.Type, "enc_rekey_retry", StringComparison.Ordinal))
         {
             bool handled = await _retryCoordinator.HandleRetryReceiptAsync(parsed, ct).ConfigureAwait(false);
             await _socket.SendNodeAsync(
-                AckStanza.Build(parsed.MessageId, "receipt", parsed.From, ReceiptStanza.TypeRetry, parsed.Participant),
+                AckStanza.Build(parsed.MessageId, "receipt", parsed.From, parsed.Type, parsed.Participant),
                 ct).ConfigureAwait(false);
             return handled;
         }
 
+        if (string.Equals(parsed.Type, ReceiptStanza.TypeServerError, StringComparison.Ordinal))
+        {
+            await _socket.SendNodeAsync(
+                AckStanza.Build(parsed.MessageId, "receipt", parsed.From, ReceiptStanza.TypeServerError, participant: null),
+                ct).ConfigureAwait(false);
+            return true;
+        }
+
         // Ack non-retry receipts and dispatch typed event
         await _socket.SendNodeAsync(
-            AckStanza.Build(parsed.MessageId, "receipt", parsed.From, parsed.Type == "delivery" ? null : parsed.Type, parsed.Participant),
+            AckStanza.Build(parsed.MessageId, "receipt", parsed.From, parsed.Type == ReceiptStanza.TypeDelivery ? null : parsed.Type, parsed.Participant),
             ct).ConfigureAwait(false);
+
+        await LearnReceiptParticipantPnAsync(parsed.Participant, parsed.ParticipantPn, parsed.TimestampSeconds, ct).ConfigureAwait(false);
+
+        if (string.Equals(parsed.Type, ReceiptStanza.TypePeerMsg, StringComparison.Ordinal))
+        {
+            await _backend.History.DeleteMessageAsync(parsed.From.ToNonAdString(), parsed.MessageId, ct).ConfigureAwait(false);
+            await _emitEvent(new ReceiptReceivedEvent(parsed.From.ToNonAdString(), parsed.From.ToNonAdString(), [parsed.MessageId], parsed.Type)).ConfigureAwait(false);
+            return true;
+        }
+
+        if (parsed.ParticipantReceipts is { Count: > 0 } partReceipts)
+        {
+            string[] aggIds = !string.IsNullOrEmpty(parsed.AggregatedExternalId)
+                ? [parsed.AggregatedExternalId]
+                : [parsed.MessageId, .. parsed.AdditionalMessageIds];
+            string chatJid = parsed.From.ToNonAdString();
+
+            foreach (AggregatedParticipantReceipt pr in partReceipts)
+            {
+                await LearnReceiptParticipantPnAsync(pr.Participant, pr.ParticipantPn, pr.TimestampSeconds, ct).ConfigureAwait(false);
+
+                bool prIsSender = string.Equals(pr.Type, ReceiptStanza.TypeSender, StringComparison.Ordinal);
+                bool prIsSelf = !prIsSender && (IsOwnUser(pr.Participant.User) || (pr.ParticipantPn is { } pn && IsOwnUser(pn.User)));
+                if (NormalizeSelfReadType(pr.Type, prIsSelf) is { } prSelfType)
+                {
+                    await _backend.History.UpdateChatReadStateAsync(chatJid, read: true, pr.TimestampSeconds, ct).ConfigureAwait(false);
+                    await _emitEvent(new ReceiptReceivedEvent(chatJid, pr.Participant.ToNonAdString(), aggIds, prSelfType)).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (prIsSelf)
+                {
+                    continue;
+                }
+
+                MessageStatus? prStatus = MapReceiptMessageStatus(pr.Type, chatJid, isIntegrityDrop: false);
+                if (prStatus is { } prStatusValue)
+                {
+                    await _backend.History.UpdateMessageStatusAsync(chatJid, aggIds, prStatusValue, ct).ConfigureAwait(false);
+                }
+
+                await _emitEvent(new ReceiptReceivedEvent(chatJid, pr.Participant.ToNonAdString(), aggIds, pr.Type)).ConfigureAwait(false);
+            }
+
+            return true;
+        }
 
         var ids = new List<string>(1 + parsed.AdditionalMessageIds.Count) { parsed.MessageId };
         ids.AddRange(parsed.AdditionalMessageIds);
 
+        bool isStatus = parsed.From.Server == Server.Broadcast && string.Equals(parsed.From.User, "status", StringComparison.Ordinal);
+        bool isBroadcast = parsed.From.Server == Server.Broadcast && !isStatus;
+        bool isDirectChat = parsed.From.Server is not (Server.Group or Server.Broadcast or Server.Newsletter);
+        bool isSender = string.Equals(parsed.Type, ReceiptStanza.TypeSender, StringComparison.Ordinal);
+
+        if (isBroadcast && parsed.Participant is { } broadcastParticipant)
+        {
+            if (IsOwnUser(broadcastParticipant.User))
+            {
+                return true;
+            }
+
+            string broadcastPeer = broadcastParticipant.ToNonAdString();
+            MessageStatus? bStatus = MapReceiptMessageStatus(parsed.Type, broadcastPeer, parsed.IsIntegrityDrop);
+            if (bStatus is { } bStatusValue)
+            {
+                await _backend.History.UpdateMessageStatusAsync(broadcastPeer, ids, bStatusValue, ct).ConfigureAwait(false);
+            }
+
+            await _emitEvent(new ReceiptReceivedEvent(broadcastPeer, broadcastPeer, ids, parsed.Type)).ConfigureAwait(false);
+            return true;
+        }
+
+        bool isSelfOrigin = !isSender && (isDirectChat
+            ? IsOwnUser(parsed.From.User)
+            : (parsed.Participant is { } part && (IsOwnUser(part.User) || (parsed.ParticipantPn is { } pPn && IsOwnUser(pPn.User)))));
+
+        if (isSelfOrigin)
+        {
+            if (isDirectChat && parsed.Recipient is null)
+            {
+                return true;
+            }
+
+            if (NormalizeSelfReadType(parsed.Type, isSelf: true) is { } selfType)
+            {
+                string selfChatJid = isDirectChat && parsed.Recipient is { } selfRecipient
+                    ? selfRecipient.ToNonAdString()
+                    : parsed.From.ToNonAdString();
+                long? readTs = parsed.HasExplicitTimestamp ? parsed.TimestampSeconds : null;
+                await _backend.History.UpdateChatReadStateAsync(selfChatJid, read: true, readTs, ct).ConfigureAwait(false);
+                await _emitEvent(new ReceiptReceivedEvent(selfChatJid, (parsed.Participant ?? parsed.From).ToNonAdString(), ids, selfType)).ConfigureAwait(false);
+            }
+
+            return true;
+        }
+
+        string effectiveType = NormalizeSelfReadType(parsed.Type, isSelf: false) ?? parsed.Type;
+        string receiptChatJid = (effectiveType is ReceiptStanza.TypeReadSelf or ReceiptStanza.TypePlayedSelf || isSender)
+            && isDirectChat
+            && parsed.Recipient is { } targetRecipient
+                ? targetRecipient.ToNonAdString()
+                : parsed.From.ToNonAdString();
+
+        if (effectiveType is ReceiptStanza.TypeReadSelf or ReceiptStanza.TypePlayedSelf)
+        {
+            long? readTs = parsed.HasExplicitTimestamp ? parsed.TimestampSeconds : null;
+            await _backend.History.UpdateChatReadStateAsync(receiptChatJid, read: true, readTs, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            MessageStatus? updatedStatus = MapReceiptMessageStatus(parsed.Type, receiptChatJid, parsed.IsIntegrityDrop);
+            if (updatedStatus is { } statusValue)
+            {
+                await _backend.History.UpdateMessageStatusAsync(receiptChatJid, ids, statusValue, ct).ConfigureAwait(false);
+            }
+        }
+
         string sender = (parsed.Participant ?? parsed.From).ToNonAdString();
-        await _emitEvent(new ReceiptReceivedEvent(parsed.From.ToNonAdString(), sender, ids, parsed.Type)).ConfigureAwait(false);
+        await _emitEvent(new ReceiptReceivedEvent(receiptChatJid, sender, ids, effectiveType)).ConfigureAwait(false);
         return true;
+    }
+
+    private async Task LearnReceiptParticipantPnAsync(Jid? participant, Jid? participantPn, long timestampSeconds, CancellationToken ct)
+    {
+        if (participant is not { } p || participantPn is not { } pn)
+        {
+            return;
+        }
+
+        string lidBare = p.IsLid() ? p.ToNonAdString() : (pn.IsLid() ? pn.ToNonAdString() : string.Empty);
+        string pnBare = pn.IsPn() ? pn.ToNonAdString() : (p.IsPn() ? p.ToNonAdString() : string.Empty);
+        if (string.IsNullOrEmpty(lidBare) || string.IsNullOrEmpty(pnBare))
+        {
+            return;
+        }
+
+        _lidPnCache.Learn(pnBare, lidBare, LidPnLearningSource.PeerJid, timestampSeconds);
+        await _backend.Protocol.UpsertLidPnMappingsAsync([new LidPnMappingRecord(pnBare, lidBare)], ct).ConfigureAwait(false);
+    }
+
+    private static MessageStatus? MapReceiptMessageStatus(string type, string chatJid, bool isIntegrityDrop)
+    {
+        if (isIntegrityDrop)
+        {
+            return MessageStatus.Error;
+        }
+
+        return type switch
+        {
+            ReceiptStanza.TypeRead => chatJid.EndsWith("@g.us", StringComparison.OrdinalIgnoreCase)
+                ? MessageStatus.DeliveryAck
+                : MessageStatus.Read,
+            ReceiptStanza.TypePlayed => chatJid.EndsWith("@g.us", StringComparison.OrdinalIgnoreCase)
+                ? MessageStatus.DeliveryAck
+                : MessageStatus.Played,
+            "" or ReceiptStanza.TypeDelivery or ReceiptStanza.TypeSender or ReceiptStanza.TypeInactive => MessageStatus.DeliveryAck,
+            _ => null
+        };
     }
 
     public async Task SendReadReceiptAsync(
@@ -188,14 +352,26 @@ public sealed class MessageReceiver
         bool played = false,
         Jid? participant = null,
         IReadOnlyList<string>? additionalIds = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Jid? recipient = null)
     {
         string type = played
             ? (isSelf ? ReceiptStanza.TypePlayedSelf : ReceiptStanza.TypePlayed)
             : (isSelf ? ReceiptStanza.TypeReadSelf : ReceiptStanza.TypeRead);
 
-        Node receipt = ReceiptStanza.Build(messageId, chatJid.ToNonAd(), type, participant, additionalMessageIds: additionalIds);
-        await _socket.SendNodeAsync(receipt, ct).ConfigureAwait(false);
+        if (additionalIds is null || additionalIds.Count < ReceiptStanza.MaxBatchSize)
+        {
+            Node receipt = ReceiptStanza.Build(messageId, chatJid.ToNonAd(), type, participant, recipient: recipient, additionalMessageIds: additionalIds);
+            await _socket.SendNodeAsync(receipt, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var allIds = new List<string>(1 + additionalIds.Count) { messageId };
+        allIds.AddRange(additionalIds);
+        foreach (Node batch in ReceiptStanza.BuildBatches(allIds, chatJid.ToNonAd(), type, participant, recipient: recipient))
+        {
+            await _socket.SendNodeAsync(batch, ct).ConfigureAwait(false);
+        }
     }
 
     public async Task RequestMediaRetryAsync(
@@ -490,7 +666,13 @@ public sealed class MessageReceiver
                         string recChat = recovered.Key.RemoteJid ?? chatBare;
                         string? recSender = recovered.Key.Participant ?? recovered.Participant;
                         ulong recTs = recovered.MessageTimestamp != 0 ? recovered.MessageTimestamp : (ulong)parsed.TimestampSeconds;
-                        MessageRecord recRecord = ToMessageRecord(recId, recChat, recSender, recovered.Key.FromMe, recTs, recovered.Message);
+                        MessageStatus recStatus = recovered.HasStatus
+                            ? (MessageStatus)(int)recovered.Status
+                            : (recovered.Key.FromMe ? MessageStatus.ServerAck : MessageStatus.Unknown);
+                        MessageRecord recRecord = ToMessageRecord(recId, recChat, recSender, recovered.Key.FromMe, recTs, recovered.Message) with
+                        {
+                            Status = recStatus
+                        };
                         await _backend.History.SaveMessageAsync(recRecord, ct).ConfigureAwait(false);
                         await _emitEvent(new MessageReceivedEvent(recRecord)).ConfigureAwait(false);
                     }
@@ -498,12 +680,19 @@ public sealed class MessageReceiver
             }
         }
 
-        await ProcessRichAddOnsAsync(parsed, message, chatBare, senderBare, ct).ConfigureAwait(false);
+        await ProcessRichAddOnsAsync(parsed, message, chatBare, senderBare, fromMe, ct).ConfigureAwait(false);
 
-        if (!IsPureSkdmWrapper(message))
+        if (!IsNonPersistedWrapper(message))
         {
-            MessageRecord record = ToMessageRecord(parsed.Id, chatBare, senderBare, fromMe, (ulong)parsed.TimestampSeconds, message);
-            await _backend.History.SaveMessageAsync(record, ct).ConfigureAwait(false);
+            MessageRecord record = ToMessageRecord(parsed.Id, chatBare, senderBare, fromMe, (ulong)parsed.TimestampSeconds, message) with
+            {
+                Status = fromMe ? MessageStatus.ServerAck : MessageStatus.Unknown
+            };
+            await _backend.History.SaveMessageAsync(record, incrementUnread: !fromMe, ct).ConfigureAwait(false);
+            if (fromMe)
+            {
+                await _backend.History.UpdateChatReadStateAsync(chatBare, read: true, ct).ConfigureAwait(false);
+            }
             if (message.GroupStatusMessageV2 is not null)
             {
                 await _emitEvent(new GroupStatusReceivedEvent(chatBare, senderBare, parsed.Id, record, parsed.TimestampSeconds)).ConfigureAwait(false);
@@ -517,6 +706,7 @@ public sealed class MessageReceiver
         Message message,
         string chatBare,
         string senderBare,
+        bool fromMe,
         CancellationToken ct)
     {
         Message m = MessageStanzas.UnwrapClassificationMessage(message);
@@ -527,7 +717,7 @@ public sealed class MessageReceiver
             string targetId = rx.Key?.Id ?? string.Empty;
             if (!string.IsNullOrEmpty(targetId))
             {
-                await _backend.History.UpsertMessageReactionAsync(chatBare, targetId, senderBare, emoji, ct).ConfigureAwait(false);
+                await _backend.History.UpsertMessageReactionAsync(chatBare, targetId, senderBare, emoji, fromMe, parsed.TimestampSeconds, ct).ConfigureAwait(false);
             }
             await _emitEvent(new MessageAddOnEvent(
                 "reaction",
@@ -571,13 +761,15 @@ public sealed class MessageReceiver
                     encRx.EncPayload.Span, encRx.EncIv.Span, sec, targetKey.Id, parentCand, modCand),
                 ct).ConfigureAwait(false) is { Result: { } decryptedRx })
         {
+            string encEmoji = decryptedRx.HasText ? decryptedRx.Text : string.Empty;
+            await _backend.History.UpsertMessageReactionAsync(chatBare, targetKey.Id, senderBare, encEmoji, fromMe, parsed.TimestampSeconds, ct).ConfigureAwait(false);
             await _emitEvent(new MessageAddOnEvent(
                 "enc_reaction",
                 chatBare,
                 senderBare,
                 targetKey.Id,
-                decryptedRx.HasText ? decryptedRx.Text : string.Empty,
-                BoolFlag: decryptedRx.HasText && decryptedRx.Text.Length > 0,
+                encEmoji,
+                BoolFlag: encEmoji.Length > 0,
                 parsed.TimestampSeconds)).ConfigureAwait(false);
         }
 
@@ -654,7 +846,7 @@ public sealed class MessageReceiver
                 };
 
                 string? summaryText = innerMsg.ProtocolMessage?.EditedMessage is { } edited
-                    ? (edited.HasConversation ? edited.Conversation : edited.ExtendedTextMessage?.Text)
+                    ? ExtractReadableText(edited)
                     : innerMsg.PollAddOptionMessage?.AddOption?.OptionName;
 
                 if (modType == AddonModificationType.MessageEdit)
@@ -715,7 +907,7 @@ public sealed class MessageReceiver
             }
             else if (pm.Type == Message.Types.ProtocolMessage.Types.Type.MessageEdit && pm.Key is { Id.Length: > 0 } editKey && pm.EditedMessage is { } ed)
             {
-                string? editedText = ed.HasConversation ? ed.Conversation : (ed.ExtendedTextMessage is { HasText: true } ext ? ext.Text : null);
+                string? editedText = ExtractReadableText(ed);
                 await _backend.History.ApplyMessageEditAsync(chatBare, editKey.Id, editedText, parsed.TimestampSeconds, ct).ConfigureAwait(false);
                 await _emitEvent(new MessageAddOnEvent(
                     "message_edit",
@@ -728,26 +920,103 @@ public sealed class MessageReceiver
             }
             else if (pm.Type == Message.Types.ProtocolMessage.Types.Type.HistorySyncNotification && pm.HistorySyncNotification is { } hsn && _historySync is not null)
             {
-                // Send hist_sync receipt before CDN download/decompression (matching whatsapp-rust without capture hooks)
-                // so the primary phone advances chunk progress smoothly without waiting on large downloads.
-                await _socket.SendNodeAsync(
-                    ReceiptStanza.Build(parsed.Id, parsed.From.ToNonAd(), ReceiptStanza.TypeHistSync),
-                    ct).ConfigureAwait(false);
-                try
+                bool hasOriginalId = hsn.HasOriginalMessageId && !string.IsNullOrWhiteSpace(hsn.OriginalMessageId);
+                string effectiveNotificationId = hasOriginalId ? hsn.OriginalMessageId : parsed.Id;
+                bool isInlinePayload = hsn.HasInitialHistBootstrapInlinePayload && hsn.InitialHistBootstrapInlinePayload.Length > 0;
+
+                await _emitEvent(new HistorySyncNotificationReceivedEvent(
+                    (global::Whatsapp.HistorySync.Types.HistorySyncType)(int)hsn.SyncType,
+                    hsn.HasChunkOrder ? hsn.ChunkOrder : null,
+                    hsn.HasProgress ? hsn.Progress : null,
+                    hsn.HasFileLength ? hsn.FileLength : 0UL,
+                    isInlinePayload)).ConfigureAwait(false);
+
+                bool isCriticalBootstrapType = hsn.SyncType is Message.Types.HistorySyncType.InitialBootstrap
+                    or Message.Types.HistorySyncType.InitialStatusV3
+                    or Message.Types.HistorySyncType.NonBlockingData;
+
+                if (isCriticalBootstrapType)
                 {
-                    await _historySync.ProcessNotificationAsync(hsn, ct).ConfigureAwait(false);
+                    if (hsn.SyncType == Message.Types.HistorySyncType.InitialBootstrap)
+                    {
+                        HistorySyncProgressState? progressState = await _backend.History
+                            .GetHistorySyncProgressStateAsync(ct)
+                            .ConfigureAwait(false);
+                        if (progressState?.InitialCompleted == true)
+                        {
+                            await _socket.SendNodeAsync(
+                                ReceiptStanza.Build(parsed.Id, parsed.From.ToNonAd(), ReceiptStanza.TypeHistSync),
+                                ct).ConfigureAwait(false);
+                            return;
+                        }
+                    }
+
+                    // Critical bootstrap anchors initial state and must not sit in pending_history_syncs
+                    // to replay stale state long after live chats/AppState have progressed.
+                    await _socket.SendNodeAsync(
+                        ReceiptStanza.Build(parsed.Id, parsed.From.ToNonAd(), ReceiptStanza.TypeHistSync),
+                        ct).ConfigureAwait(false);
+                    try
+                    {
+                        await _historySync.ProcessCriticalBootstrapNotificationAsync(effectiveNotificationId, hsn, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        await _emitEvent(new DecryptionFailureEvent(
+                            effectiveNotificationId,
+                            chatBare,
+                            senderBare,
+                            "HistorySyncDownloadError",
+                            RetryCount: 0,
+                            SentRetryReceipt: false,
+                            Detail: $"{ex.GetType().Name}: {ex.Message}")).ConfigureAwait(false);
+                    }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                else if (!isInlinePayload && (!hsn.HasDirectPath || string.IsNullOrWhiteSpace(hsn.DirectPath)))
                 {
-                    // History CDN fetch failure must not poison Signal ratchet or suppress stanza ack.
-                    await _emitEvent(new DecryptionFailureEvent(
-                        parsed.Id,
-                        chatBare,
-                        senderBare,
-                        "HistorySyncDownloadError",
-                        RetryCount: 0,
-                        SentRetryReceipt: false,
-                        Detail: $"{ex.GetType().Name}: {ex.Message}")).ConfigureAwait(false);
+                    // Metadata/status notifications (e.g. MESSAGE_ACCESS_STATUS) carry no CDN blob; ack and skip queuing.
+                    await _socket.SendNodeAsync(
+                        ReceiptStanza.Build(parsed.Id, parsed.From.ToNonAd(), ReceiptStanza.TypeHistSync),
+                        ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Persist post-bootstrap Recent/Full/PushName/OnDemand notifications BEFORE sending hist_sync
+                    // so mid-download disconnects or restarts can recover and retry safely.
+                    await _backend.History.EnqueuePendingHistorySyncAsync(
+                        effectiveNotificationId,
+                        hsn.ToByteArray(),
+                        replaceExisting: hasOriginalId,
+                        ct).ConfigureAwait(false);
+                    await _socket.SendNodeAsync(
+                        ReceiptStanza.Build(parsed.Id, parsed.From.ToNonAd(), ReceiptStanza.TypeHistSync),
+                        ct).ConfigureAwait(false);
+
+                    if (_onPendingHistorySyncEnqueued is not null)
+                    {
+                        // Offload multi-MB Recent/Full/OnDemand downloads onto the background drain loop
+                        // so the socket receive path never stalls on CDN fetches or bulk SQLite commits.
+                        _onPendingHistorySyncEnqueued();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            await _historySync.ProcessPendingNotificationAsync(effectiveNotificationId, hsn, ct).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            // Keep queued (or marked reupload_pending on 404/410) while surfacing the error.
+                            await _emitEvent(new DecryptionFailureEvent(
+                                effectiveNotificationId,
+                                chatBare,
+                                senderBare,
+                                "HistorySyncDownloadError",
+                                RetryCount: 0,
+                                SentRetryReceipt: false,
+                                Detail: $"{ex.GetType().Name}: {ex.Message}")).ConfigureAwait(false);
+                        }
+                    }
                 }
             }
             else if (pm.Type == Message.Types.ProtocolMessage.Types.Type.AppStateSyncKeyShare
@@ -847,6 +1116,16 @@ public sealed class MessageReceiver
         if (m.RichResponseMessage is { } rich)
         {
             ParsedBotRichResponse parsedRich = BotStanzas.ExtractRichResponse(rich);
+            if (parsed.BotInfo?.EditTargetId is { Length: > 0 } botTargetId
+                && !string.IsNullOrEmpty(parsedRich.SummaryText))
+            {
+                await _backend.History.ApplyMessageEditAsync(
+                    chatBare,
+                    botTargetId,
+                    parsedRich.SummaryText,
+                    parsed.TimestampSeconds,
+                    ct).ConfigureAwait(false);
+            }
             BotMetadata? botMeta = message.MessageContextInfo?.BotMetadata;
             await _emitEvent(new BotRichResponseReceivedEvent(
                 chatBare,
@@ -1099,7 +1378,7 @@ public sealed class MessageReceiver
                 ? await _retryCoordinator.BuildRetryKeyBundleAsync(ct).ConfigureAwait(false)
                 : null;
 
-            bool isGroup = parsed.From.IsGroup();
+            bool isGroupOrBroadcast = parsed.From.IsGroup() || parsed.From.Server == Server.Broadcast;
             Node retryReceipt = RetryAndMediaRetryStanzas.BuildRetryReceipt(
                 parsed.Id,
                 parsed.From,
@@ -1107,7 +1386,7 @@ public sealed class MessageReceiver
                 retryCount,
                 _credentials.RegistrationId,
                 reason,
-                participant: isGroup ? parsed.SenderDeviceJid : null,
+                participant: isGroupOrBroadcast ? parsed.SenderDeviceJid : null,
                 recipient: parsed.Recipient,
                 localKeys: localKeys,
                 hideFailedDecrypt: failedEnc.HideDecryptFail);
@@ -1135,11 +1414,12 @@ public sealed class MessageReceiver
             return;
         }
 
+        bool isGroupOrBroadcast = parsed.From.IsGroup() || parsed.From.Server == Server.Broadcast;
         Node receipt = ReceiptStanza.Build(
             parsed.Id,
             parsed.From.ToNonAd(),
             type: null,
-            participant: parsed.From.IsGroup() ? parsed.SenderDeviceJid : null);
+            participant: isGroupOrBroadcast ? parsed.SenderDeviceJid : null);
         await _socket.SendNodeAsync(receipt, ct).ConfigureAwait(false);
     }
 
@@ -1187,6 +1467,14 @@ public sealed class MessageReceiver
             _lidPnCache.Learn(pnBare, lidBare, LidPnLearningSource.PeerJid, parsed.TimestampSeconds);
             await _backend.Protocol.UpsertLidPnMappingsAsync([new LidPnMappingRecord(pnBare, lidBare)], ct).ConfigureAwait(false);
         }
+
+        if (!string.IsNullOrWhiteSpace(parsed.PushName) && parsed.Recipient is null)
+        {
+            string senderBare = parsed.SenderDeviceJid.ToNonAdString();
+            await _backend.History.UpsertContactAsync(
+                new ContactRecord(senderBare, Name: null, Pushname: parsed.PushName, PhoneNumber: null),
+                ct).ConfigureAwait(false);
+        }
     }
 
     private static RetryReason ClassifyRetryReason(Exception ex, string encType)
@@ -1211,17 +1499,51 @@ public sealed class MessageReceiver
         return encType == "skmsg" ? RetryReason.InvalidSession : RetryReason.InvalidMessage;
     }
 
-    private static bool IsPureSkdmWrapper(Message message) =>
-        message.SenderKeyDistributionMessage is not null
-        && !message.HasConversation
-        && message.ExtendedTextMessage is null
-        && message.ImageMessage is null
-        && message.VideoMessage is null
-        && message.AudioMessage is null
-        && message.DocumentMessage is null
-        && message.StickerMessage is null
-        && message.ProtocolMessage is null
-        && message.ReactionMessage is null;
+    private static bool IsNonPersistedWrapper(Message message)
+    {
+        if (message.SenderKeyDistributionMessage is not null
+            && !message.HasConversation
+            && message.ExtendedTextMessage is null
+            && message.ImageMessage is null
+            && message.VideoMessage is null
+            && message.PtvMessage is null
+            && message.AudioMessage is null
+            && message.DocumentMessage is null
+            && message.StickerMessage is null
+            && message.ContactMessage is null
+            && message.ContactsArrayMessage is null
+            && message.LocationMessage is null
+            && message.LiveLocationMessage is null
+            && message.PollCreationMessage is null
+            && message.PollCreationMessageV2 is null
+            && message.PollCreationMessageV3 is null
+            && message.EventMessage is null
+            && message.InteractiveMessage is null
+            && message.ButtonsMessage is null
+            && message.ListMessage is null
+            && message.TemplateMessage is null
+            && message.ViewOnceMessage is null
+            && message.ViewOnceMessageV2 is null
+            && message.ViewOnceMessageV2Extension is null
+            && message.EphemeralMessage is null
+            && message.DocumentWithCaptionMessage is null
+            && message.EditedMessage is null
+            && message.ProtocolMessage is null
+            && message.ReactionMessage is null)
+        {
+            return true;
+        }
+
+        Message m = MessageStanzas.UnwrapClassificationMessage(message);
+        return m.ReactionMessage is not null
+            || m.EncReactionMessage is not null
+            || m.PollUpdateMessage is not null
+            || m.EncEventResponseMessage is not null
+            || m.PinInChatMessage is not null
+            || m.KeepInChatMessage is not null
+            || m.SecretEncryptedMessage is not null
+            || m.ProtocolMessage is not null;
+    }
 
     internal static MessageRecord ToMessageRecord(
         string id,
@@ -1268,7 +1590,7 @@ public sealed class MessageReceiver
                 doc.HasMimetype ? doc.Mimetype : null, doc.HasDirectPath ? doc.DirectPath : null, doc.MediaKey?.ToByteArray(), doc.FileSha256?.ToByteArray(), doc.FileEncSha256?.ToByteArray(),
                 quotedId, quotedSender, quotedText, FileLength: doc.HasFileLength ? doc.FileLength : null);
         }
-        if (m.ProtocolMessage is not null)
+        if (m.ProtocolMessage is not null || m.ReactionMessage is not null)
         {
             return new MessageRecord(id, chatJid, senderJid, fromMe, timestampSeconds, MessageType.Protocol, null);
         }
@@ -1278,9 +1600,12 @@ public sealed class MessageReceiver
         if (interactive is not null && InteractiveMessageParser.ExtractEmbeddedMediaHeader(m) is { } hdrMedia)
         {
             MessageRecord hdrRec = ToMessageRecord(id, chatJid, senderJid, fromMe, timestampSeconds, hdrMedia);
-            string? hdrText = InteractiveMessageParser.ExtractSummaryText(interactive) ?? hdrRec.Text;
+            string? summaryText = InteractiveMessageParser.ExtractSummaryText(interactive);
+            string? hdrText = summaryText ?? hdrRec.Text;
+            MessageType hdrType = !string.IsNullOrEmpty(summaryText) ? MessageType.Text : hdrRec.Type;
             return hdrRec with
             {
+                Type = hdrType,
                 Text = hdrText,
                 QuotedMessageId = quotedId,
                 QuotedSenderJid = quotedSender,
@@ -1345,8 +1670,7 @@ public sealed class MessageReceiver
                     ?? (u.RichResponseMessage is { } rich ? BotStanzas.ExtractRichResponse(rich).SummaryText : null)
                     ?? (u.ScheduledCallCreationMessage is { HasTitle: true } scc ? scc.Title : null)
                     ?? (u.CallLogMesssage is { } clm ? $"{(clm.IsVideo ? "Video" : "Voice")} call ({clm.CallOutcome})" : null)
-                    ?? (u.StatusQuestionAnswerMessage is { HasText: true } sqa ? sqa.Text : null)
-                    ?? (u.ReactionMessage is { HasText: true } rx ? rx.Text : null));
+                    ?? (u.StatusQuestionAnswerMessage is { HasText: true } sqa ? sqa.Text : null));
     }
 
     private async Task HandleNewsletterPlaintextAsync(IncomingMessageStanza parsed, CancellationToken ct)
@@ -1403,6 +1727,14 @@ public sealed class MessageReceiver
             AckStanza.Build(parsed.Id, "message", parsed.From, parsed.Type, parsed.Participant),
             ct).ConfigureAwait(false);
     }
+
+    private static string? NormalizeSelfReadType(string type, bool isSelf) => type switch
+    {
+        ReceiptStanza.TypeReadSelf or ReceiptStanza.TypePlayedSelf => type,
+        ReceiptStanza.TypeRead when isSelf => ReceiptStanza.TypeReadSelf,
+        ReceiptStanza.TypePlayed when isSelf => ReceiptStanza.TypePlayedSelf,
+        _ => null
+    };
 
     private bool IsOwnUser(string user) =>
         (_credentials.Pn is Jid pn && string.Equals(pn.User, user, StringComparison.Ordinal))

@@ -78,15 +78,16 @@ internal sealed class SqliteSignalStore : ISignalStore
         {
             using var cmd = conn.CreateCommand();
             // Matches bare user (`user@server`) and device-suffixed (`user:device@server`) or Signal `user.0` forms.
+            string escapedUser = EscapeLikePattern(user);
             cmd.CommandText = """
                 DELETE FROM signal_sessions
                 WHERE device_id = $deviceId
-                  AND (address LIKE $colonPrefix OR address LIKE $dotPrefix OR address LIKE $atPrefix);
+                  AND (address LIKE $colonPrefix ESCAPE '\' OR address LIKE $dotPrefix ESCAPE '\' OR address LIKE $atPrefix ESCAPE '\');
                 """;
             cmd.Parameters.AddWithValue("$deviceId", _deviceId);
-            cmd.Parameters.AddWithValue("$colonPrefix", $"{user}:%@%");
-            cmd.Parameters.AddWithValue("$dotPrefix", $"{user}.%");
-            cmd.Parameters.AddWithValue("$atPrefix", $"{user}@%");
+            cmd.Parameters.AddWithValue("$colonPrefix", $"{escapedUser}:%@%");
+            cmd.Parameters.AddWithValue("$dotPrefix", $"{escapedUser}.%");
+            cmd.Parameters.AddWithValue("$atPrefix", $"{escapedUser}@%");
             await cmd.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }, ct));
     }
@@ -432,17 +433,23 @@ internal sealed class SqliteSignalStore : ISignalStore
             }
             else
             {
+                string escapedPrefix = EscapeLikePattern(userPrefix);
                 cmd.CommandText = """
                     DELETE FROM sender_key_devices
                     WHERE group_jid = $groupJid AND device_id = $deviceId
-                      AND (device_jid LIKE $colonPrefix OR device_jid LIKE $atPrefix);
+                      AND (device_jid LIKE $colonPrefix ESCAPE '\' OR device_jid LIKE $atPrefix ESCAPE '\');
                     """;
-                cmd.Parameters.AddWithValue("$colonPrefix", $"{userPrefix}:%");
-                cmd.Parameters.AddWithValue("$atPrefix", $"{userPrefix}@%");
+                cmd.Parameters.AddWithValue("$colonPrefix", $"{escapedPrefix}:%");
+                cmd.Parameters.AddWithValue("$atPrefix", $"{escapedPrefix}@%");
             }
             cmd.Parameters.AddWithValue("$groupJid", groupJid);
             cmd.Parameters.AddWithValue("$deviceId", _deviceId);
             await cmd.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }, ct));
     }
+
+    private static string EscapeLikePattern(string value) =>
+        value.Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("%", "\\%", StringComparison.Ordinal)
+            .Replace("_", "\\_", StringComparison.Ordinal);
 }

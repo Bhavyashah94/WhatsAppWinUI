@@ -33,7 +33,8 @@ public enum AppStateErrorKind
     DuplicateIndexInPatch,
     DecryptionFailed,
     DecodeFailed,
-    ExternalBlobDownloadFailed
+    ExternalBlobDownloadFailed,
+    TerminalPatch
 }
 
 public readonly record struct AppStateFoldReport(int Folded, int Unkeyed, int Valueless);

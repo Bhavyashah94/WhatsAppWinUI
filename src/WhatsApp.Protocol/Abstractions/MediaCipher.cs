@@ -18,6 +18,9 @@ public enum WaMediaType
     Sticker,
     StickerPack,
     StickerPackThumbnail,
+    ImageThumbnail,
+    VideoThumbnail,
+    DocumentThumbnail,
     LinkThumbnail,
     ProductCatalogImage,
     MusicArtwork,
@@ -31,7 +34,9 @@ public enum WaMediaType
     NewsletterGif,
     NewsletterLinkThumbnail,
     Ptt,
-    Gif
+    Gif,
+    Ptv,
+    Preview
 }
 
 public sealed record MediaUploadEncryptionResult(
@@ -72,12 +77,17 @@ public static class MediaCipher
         WaMediaType.Gif => "gif",
         WaMediaType.Audio => "audio",
         WaMediaType.Ptt => "ptt",
+        WaMediaType.Ptv => "ptv",
+        WaMediaType.Preview => "preview",
         WaMediaType.Document => "document",
         WaMediaType.History => "md-msg-hist",
         WaMediaType.GroupHistory => "group-history",
         WaMediaType.AppState => "md-app-state",
         WaMediaType.StickerPack => "sticker-pack",
         WaMediaType.StickerPackThumbnail => "thumbnail-sticker-pack",
+        WaMediaType.ImageThumbnail => "thumbnail-image",
+        WaMediaType.VideoThumbnail => "thumbnail-video",
+        WaMediaType.DocumentThumbnail => "thumbnail-document",
         WaMediaType.LinkThumbnail => "thumbnail-link",
         WaMediaType.ProductCatalogImage => "product-catalog-image",
         WaMediaType.MusicArtwork => "music-artwork",
@@ -95,8 +105,8 @@ public static class MediaCipher
 
     public static string GetUploadPath(this WaMediaType mediaType) => mediaType switch
     {
-        WaMediaType.Image or WaMediaType.Sticker => "/mms/image",
-        WaMediaType.Video or WaMediaType.Gif => "/mms/video",
+        WaMediaType.Image or WaMediaType.Sticker or WaMediaType.Preview => "/mms/image",
+        WaMediaType.Video or WaMediaType.Gif or WaMediaType.Ptv => "/mms/video",
         WaMediaType.Audio or WaMediaType.Ptt => "/mms/audio",
         WaMediaType.Document => "/mms/document",
         WaMediaType.History => "/mms/md-msg-hist",
@@ -104,6 +114,9 @@ public static class MediaCipher
         WaMediaType.AppState => "/mms/md-app-state",
         WaMediaType.StickerPack => "/mms/sticker-pack",
         WaMediaType.StickerPackThumbnail => "/mms/thumbnail-sticker-pack",
+        WaMediaType.ImageThumbnail => "/mms/thumbnail-image",
+        WaMediaType.VideoThumbnail => "/mms/thumbnail-video",
+        WaMediaType.DocumentThumbnail => "/mms/thumbnail-document",
         WaMediaType.LinkThumbnail => "/mms/thumbnail-link",
         WaMediaType.ProductCatalogImage => "/product/image",
         WaMediaType.MusicArtwork => "/mms/music-artwork",
@@ -130,7 +143,7 @@ public static class MediaCipher
             or WaMediaType.NewsletterLinkThumbnail);
 
     public static bool UsesSidecar(this WaMediaType mediaType) =>
-        mediaType is WaMediaType.Audio or WaMediaType.Ptt or WaMediaType.Video or WaMediaType.Gif;
+        mediaType is WaMediaType.Audio or WaMediaType.Ptt or WaMediaType.Video or WaMediaType.Gif or WaMediaType.Ptv;
 
     public static string ToUrlSafeBase64NoPad(ReadOnlySpan<byte> bytes) =>
         Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
@@ -296,7 +309,8 @@ public static class MediaCipher
     public static ReadOnlySpan<byte> GetAppInfo(WaMediaType mediaType) => mediaType switch
     {
         WaMediaType.Image or WaMediaType.Sticker or WaMediaType.ProductCatalogImage => "WhatsApp Image Keys"u8,
-        WaMediaType.Video or WaMediaType.Gif => "WhatsApp Video Keys"u8,
+        WaMediaType.Video or WaMediaType.Gif or WaMediaType.Ptv => "WhatsApp Video Keys"u8,
+        WaMediaType.Preview => "Messenger Preview Keys"u8,
         WaMediaType.Audio or WaMediaType.Ptt => "WhatsApp Audio Keys"u8,
         WaMediaType.Document => "WhatsApp Document Keys"u8,
         WaMediaType.History => "WhatsApp History Keys"u8,
@@ -304,6 +318,9 @@ public static class MediaCipher
         WaMediaType.AppState => "WhatsApp App State Keys"u8,
         WaMediaType.StickerPack => "WhatsApp Sticker Pack Keys"u8,
         WaMediaType.StickerPackThumbnail => "WhatsApp Sticker Pack Thumbnail Keys"u8,
+        WaMediaType.ImageThumbnail => "WhatsApp Image Thumbnail Keys"u8,
+        WaMediaType.VideoThumbnail => "WhatsApp Video Thumbnail Keys"u8,
+        WaMediaType.DocumentThumbnail => "WhatsApp Document Thumbnail Keys"u8,
         WaMediaType.LinkThumbnail => "WhatsApp Link Thumbnail Keys"u8,
         WaMediaType.MusicArtwork or WaMediaType.NewsletterMusicArtwork => "WhatsApp Music Artwork Keys"u8,
         _ => throw new ArgumentOutOfRangeException(nameof(mediaType), mediaType, "Unsupported WaMediaType")
@@ -318,6 +335,19 @@ public static class MediaCipher
         ReadOnlySpan<byte> mediaKey,
         ReadOnlySpan<byte> info)
     {
+        var (iv, cipherKey, macKey, _) = DeriveMediaKeysWithRefKey(mediaKey, info);
+        return (iv, cipherKey, macKey);
+    }
+
+    public static (byte[] Iv, byte[] CipherKey, byte[] MacKey, byte[] RefKey) DeriveMediaKeysWithRefKey(
+        ReadOnlySpan<byte> mediaKey,
+        WaMediaType mediaType)
+        => DeriveMediaKeysWithRefKey(mediaKey, GetAppInfo(mediaType));
+
+    public static (byte[] Iv, byte[] CipherKey, byte[] MacKey, byte[] RefKey) DeriveMediaKeysWithRefKey(
+        ReadOnlySpan<byte> mediaKey,
+        ReadOnlySpan<byte> info)
+    {
         if (mediaKey.Length != MediaKeyLength)
         {
             throw new ArgumentException($"MediaKey must be exactly {MediaKeyLength} bytes", nameof(mediaKey));
@@ -326,7 +356,7 @@ public static class MediaCipher
         byte[] expanded = new byte[ExpandedKeyLength];
         HKDF.DeriveKey(HashAlgorithmName.SHA256, mediaKey, expanded, salt: default, info: info);
 
-        return (expanded[..16], expanded[16..48], expanded[48..80]);
+        return (expanded[..16], expanded[16..48], expanded[48..80], expanded[80..112]);
     }
 
     public static byte[] DecryptBlob(
@@ -752,5 +782,108 @@ public static class MediaCipher
                 Buffer.BlockCopy(_chunk, 0, _overlap, shift, len);
             }
         }
+    }
+
+    public static bool IsFullCiphertext(int byteLength) => byteLength % AesBlockSize == MediaMacSize;
+
+    /// <summary>
+    /// Verifies a partial/scan chunk against its sidecar MAC and decrypts it using canonical
+    /// synthetic PKCS#7 tail padding (<c>[0x02, 0x02]</c>) so non-final AES-CBC chunks decrypt cleanly.
+    /// </summary>
+    public static (byte[] Plaintext, byte[] NextIv) DecryptPartialChunk(
+        ReadOnlySpan<byte> cipherKey,
+        ReadOnlySpan<byte> iv,
+        ReadOnlySpan<byte> chunkWithOptionalMac,
+        ReadOnlySpan<byte> macKey,
+        ReadOnlySpan<byte> expectedSidecarMac)
+    {
+        if (expectedSidecarMac.Length < MediaMacSize || expectedSidecarMac.Length > 32)
+        {
+            throw new CryptographicException($"Invalid sidecar MAC length: {expectedSidecarMac.Length}");
+        }
+        if (iv.Length != AesBlockSize)
+        {
+            throw new ArgumentException($"IV must be {AesBlockSize} bytes.", nameof(iv));
+        }
+
+        byte[] macInput = new byte[iv.Length + chunkWithOptionalMac.Length];
+        iv.CopyTo(macInput);
+        chunkWithOptionalMac.CopyTo(macInput.AsSpan(iv.Length));
+        byte[] computedFullMac = HMACSHA256.HashData(macKey, macInput);
+        if (!CryptographicOperations.FixedTimeEquals(computedFullMac.AsSpan(0, expectedSidecarMac.Length), expectedSidecarMac))
+        {
+            throw new CryptographicException("Partial media chunk sidecar HMAC mismatch");
+        }
+
+        ReadOnlySpan<byte> cipherChunk = IsFullCiphertext(chunkWithOptionalMac.Length)
+            ? chunkWithOptionalMac[..^MediaMacSize]
+            : chunkWithOptionalMac;
+        if (cipherChunk.Length < AesBlockSize || cipherChunk.Length % AesBlockSize != 0)
+        {
+            throw new CryptographicException($"Partial ciphertext length {cipherChunk.Length} is not block-aligned.");
+        }
+
+        byte[] nextIv = cipherChunk[^AesBlockSize..].ToArray();
+        ReadOnlySpan<byte> syntheticPlainPad = [0x02, 0x02];
+        using var aes = Aes.Create();
+        aes.Key = cipherKey.ToArray();
+        aes.Mode = CipherMode.CBC;
+        aes.Padding = PaddingMode.PKCS7;
+        byte[] syntheticPadBlock = aes.EncryptCbc(syntheticPlainPad, nextIv, PaddingMode.PKCS7);
+
+        byte[] paddedCipher = new byte[cipherChunk.Length + syntheticPadBlock.Length];
+        cipherChunk.CopyTo(paddedCipher);
+        syntheticPadBlock.CopyTo(paddedCipher.AsSpan(cipherChunk.Length));
+
+        byte[] decryptedWithPad = aes.DecryptCbc(paddedCipher, iv, PaddingMode.PKCS7);
+        if (decryptedWithPad.Length < syntheticPlainPad.Length)
+        {
+            throw new CryptographicException("Partial decryption produced invalid output length.");
+        }
+
+        byte[] plaintext = decryptedWithPad.AsSpan(0, decryptedWithPad.Length - syntheticPlainPad.Length).ToArray();
+        return (plaintext, nextIv);
+    }
+
+    public static (byte[] Plaintext, byte[] PlaintextSha256) DecryptPartialChunks(
+        ReadOnlySpan<byte> mediaKey,
+        WaMediaType mediaType,
+        ReadOnlySpan<byte> encryptedPrefix,
+        ReadOnlySpan<byte> sidecar,
+        ReadOnlySpan<int> scanLengths,
+        ReadOnlySpan<int> alignedScanLengths,
+        int targetScans)
+    {
+        int scans = Math.Min(targetScans, Math.Min(scanLengths.Length, alignedScanLengths.Length));
+        if (scans < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(targetScans), "targetScans must be at least 1.");
+        }
+        if (sidecar.Length < scans * MediaMacSize)
+        {
+            throw new ArgumentException("Sidecar is shorter than required for targetScans.", nameof(sidecar));
+        }
+
+        var (iv, cipherKey, macKey) = DeriveMediaKeys(mediaKey, mediaType);
+        byte[] currentIv = iv;
+        int encOffset = 0;
+        int totalPlainLength = 0;
+        using var outMs = new MemoryStream();
+
+        for (int i = 0; i < scans; i++)
+        {
+            int alignedLen = alignedScanLengths[i];
+            ReadOnlySpan<byte> slice = encryptedPrefix.Slice(encOffset, alignedLen);
+            ReadOnlySpan<byte> mac = sidecar.Slice(i * MediaMacSize, MediaMacSize);
+            var (chunkPlain, nextIv) = DecryptPartialChunk(cipherKey, currentIv, slice, macKey, mac);
+            outMs.Write(chunkPlain);
+            encOffset += alignedLen;
+            currentIv = nextIv;
+            totalPlainLength += scanLengths[i];
+        }
+
+        byte[] raw = outMs.ToArray();
+        byte[] plaintext = raw.Length > totalPlainLength ? raw[..totalPlainLength] : raw;
+        return (plaintext, SHA256.HashData(plaintext));
     }
 }

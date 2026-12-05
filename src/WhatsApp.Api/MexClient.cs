@@ -8,12 +8,25 @@ public sealed class MexException : Exception
 {
     public string OperationName { get; }
     public IReadOnlyList<MexGraphQLError> Errors { get; }
+    public int? ErrorCode { get; }
+    public bool? IsRetryable { get; }
+    public MexGraphQLError? PrimaryError { get; }
 
-    public MexException(string operationName, string message, IReadOnlyList<MexGraphQLError>? errors = null)
-        : base(message)
+    public MexException(
+        string operationName,
+        string message,
+        IReadOnlyList<MexGraphQLError>? errors = null,
+        int? errorCode = null,
+        bool? isRetryable = null,
+        MexGraphQLError? primaryError = null,
+        Exception? innerException = null)
+        : base(message, innerException)
     {
         OperationName = operationName;
         Errors = errors ?? Array.Empty<MexGraphQLError>();
+        ErrorCode = errorCode;
+        IsRetryable = isRetryable;
+        PrimaryError = primaryError;
     }
 }
 
@@ -42,14 +55,73 @@ public sealed class MexClient
         Node iq = MexStanzas.BuildQuery(iqId, doc, variables);
         Node resp = await _iqClient.SendIqAsync(iq, timeout ?? IqClient.DefaultTimeout, ct).ConfigureAwait(false);
 
-        MexExecutionResponse parsed = MexStanzas.ParseResponse(resp);
+        MexExecutionResponse parsed;
+        try
+        {
+            parsed = MexStanzas.ParseResponse(resp);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            throw new MexException(
+                doc.Name,
+                $"MEX GraphQL '{doc.Name}' returned invalid JSON payload: {ex.Message}",
+                innerException: ex);
+        }
+
         if (parsed.HasFatalErrors)
         {
-            string firstMsg = parsed.Errors.FirstOrDefault()?.Message ?? "Unknown MEX GraphQL error";
-            throw new MexException(doc.Name, $"MEX GraphQL '{doc.Name}' returned error(s): {firstMsg}", parsed.Errors);
+            MexGraphQLError? primary = SelectPrimaryError(parsed.Errors);
+            int errorCode = primary?.Extensions?.ErrorCode ?? 500;
+            bool? isRetryable = primary?.Extensions?.IsRetryable;
+            string primaryMsg = !string.IsNullOrEmpty(primary?.Message)
+                ? primary.Message
+                : "Unknown MEX GraphQL error";
+
+            throw new MexException(
+                doc.Name,
+                $"MEX GraphQL '{doc.Name}' returned error(s): {primaryMsg}",
+                parsed.Errors,
+                errorCode,
+                isRetryable,
+                primary);
+        }
+
+        if (parsed.Data is null)
+        {
+            throw new MexException(doc.Name, $"MEX GraphQL '{doc.Name}' response is missing 'data'.");
         }
 
         return parsed;
+    }
+
+    /// <summary>
+    /// Selects the primary fatal GraphQL error matching <c>WAWebMexRelayEnvironment.parseFatalExtensionError</c>:
+    /// first error with <c>is_summary == true</c>, else first with <c>error_code != null</c>, else first error.
+    /// </summary>
+    public static MexGraphQLError? SelectPrimaryError(IReadOnlyList<MexGraphQLError> errors)
+    {
+        if (errors is null || errors.Count == 0)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < errors.Count; i++)
+        {
+            if (errors[i].Extensions?.IsSummary == true)
+            {
+                return errors[i];
+            }
+        }
+
+        for (int i = 0; i < errors.Count; i++)
+        {
+            if (errors[i].Extensions?.ErrorCode is not null)
+            {
+                return errors[i];
+            }
+        }
+
+        return errors[0];
     }
 
     public static string? TryGetString(JsonElement? data, string property1, string property2)

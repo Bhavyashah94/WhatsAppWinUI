@@ -33,6 +33,7 @@ public interface ILidPnCache
     bool TryGetPn(string lidJid, out string? pnJid);
     bool TryGetLid(string pnJid, out string? lidJid);
     IReadOnlyList<string> LookupByContactHash(string base64Hash);
+    bool Remove(string lidJid);
     int Count { get; }
     void Clear();
 }
@@ -63,6 +64,12 @@ public sealed class LidPnCache : ILidPnCache
 
         string normalizedPn = NormalizeJid(pnJid, "s.whatsapp.net");
         string normalizedLid = NormalizeJid(lidJid, "lid");
+        if (!HasValidUserAndServer(normalizedPn, "@s.whatsapp.net") ||
+            !HasValidUserAndServer(normalizedLid, "@lid"))
+        {
+            return;
+        }
+
         long ts = timestampUnixSeconds ?? _timeProvider.GetUtcNow().ToUnixTimeSeconds();
 
         var entry = new LidPnEntry(normalizedPn, normalizedLid, ts, source);
@@ -98,6 +105,12 @@ public sealed class LidPnCache : ILidPnCache
 
     public bool TryGetPn(string lidJid, out string? pnJid)
     {
+        if (string.IsNullOrWhiteSpace(lidJid))
+        {
+            pnJid = null;
+            return false;
+        }
+
         string normalizedLid = NormalizeJid(lidJid, "lid");
         if (_lidToEntry.TryGetValue(normalizedLid, out LidPnEntry? entry))
         {
@@ -111,6 +124,12 @@ public sealed class LidPnCache : ILidPnCache
 
     public bool TryGetLid(string pnJid, out string? lidJid)
     {
+        if (string.IsNullOrWhiteSpace(pnJid))
+        {
+            lidJid = null;
+            return false;
+        }
+
         string normalizedPn = NormalizeJid(pnJid, "s.whatsapp.net");
         if (_pnToLatestEntry.TryGetValue(normalizedPn, out LidPnEntry? entry))
         {
@@ -136,6 +155,34 @@ public sealed class LidPnCache : ILidPnCache
 
     public IReadOnlyList<LidPnEntry> GetAllEntries() => _lidToEntry.Values.ToArray();
 
+    public bool Remove(string lidJid)
+    {
+        if (string.IsNullOrWhiteSpace(lidJid))
+        {
+            return false;
+        }
+
+        string normalizedLid = NormalizeJid(lidJid, "lid");
+        if (!_lidToEntry.TryRemove(normalizedLid, out LidPnEntry? removed))
+        {
+            return false;
+        }
+
+        if (_pnToLatestEntry.TryGetValue(removed.PnJid, out LidPnEntry? latest) &&
+            string.Equals(latest.LidJid, normalizedLid, StringComparison.OrdinalIgnoreCase))
+        {
+            _pnToLatestEntry.TryRemove(new KeyValuePair<string, LidPnEntry>(removed.PnJid, latest));
+        }
+
+        string lidHash = ContactHash.ComputeBase64(normalizedLid);
+        if (_hashToJids.TryGetValue(lidHash, out ConcurrentDictionary<string, byte>? jids))
+        {
+            jids.TryRemove(normalizedLid, out _);
+        }
+
+        return true;
+    }
+
     public void Clear()
     {
         _lidToEntry.Clear();
@@ -156,14 +203,18 @@ public sealed class LidPnCache : ILidPnCache
     {
         string trimmed = raw.Trim();
         int atIndex = trimmed.IndexOf('@');
+        string user;
+        string server;
         if (atIndex == -1)
         {
-            string bareUser = StripDevice(trimmed);
-            return $"{bareUser}@{defaultServer}";
+            user = StripDevice(trimmed);
+            server = defaultServer;
         }
-
-        string user = StripDevice(trimmed[..atIndex]);
-        string server = trimmed[(atIndex + 1)..];
+        else
+        {
+            user = StripDevice(trimmed[..atIndex]);
+            server = trimmed[(atIndex + 1)..];
+        }
 
         if (server.Equals("c.us", StringComparison.OrdinalIgnoreCase))
         {
@@ -177,13 +228,34 @@ public sealed class LidPnCache : ILidPnCache
         {
             server = "lid";
         }
+        else
+        {
+            server = server.ToLowerInvariant();
+        }
 
-        return $"{user}@{server.ToLowerInvariant()}";
+        if (server == "s.whatsapp.net")
+        {
+            user = StripAgent(user);
+        }
+
+        return $"{user}@{server}";
     }
+
+    private static bool HasValidUserAndServer(string normalizedJid, string expectedServerSuffix) =>
+        normalizedJid.EndsWith(expectedServerSuffix, StringComparison.Ordinal) &&
+        normalizedJid.Length > expectedServerSuffix.Length;
 
     private static string StripDevice(string userPart)
     {
         int colon = userPart.IndexOf(':');
         return colon >= 0 ? userPart[..colon] : userPart;
+    }
+
+    private static string StripAgent(string userPart)
+    {
+        int dot = userPart.LastIndexOf('.');
+        return dot >= 0 && byte.TryParse(userPart[(dot + 1)..], out _)
+            ? userPart[..dot]
+            : userPart;
     }
 }

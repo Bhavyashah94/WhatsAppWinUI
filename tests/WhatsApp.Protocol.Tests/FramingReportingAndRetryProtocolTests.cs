@@ -113,6 +113,68 @@ public sealed class FramingReportingAndRetryProtocolTests
     }
 
     [TestMethod]
+    public void ReportingToken_RespectsCanonicalExclusions_Field58_And_Versions()
+    {
+        var secret = new byte[32];
+        for (int i = 0; i < 32; i++) secret[i] = (byte)(i + 1);
+        string sender = "15551110000:0@s.whatsapp.net";
+        string remote = "15552220000@s.whatsapp.net";
+
+        // 1. Excluded message types
+        Assert.IsFalse(ReportingTokenGenerator.ShouldIncludeReportingToken(new Message { PinInChatMessage = new Message.Types.PinInChatMessage() }));
+        Assert.IsFalse(ReportingTokenGenerator.ShouldIncludeReportingToken(new Message { EncEventResponseMessage = new Message.Types.EncEventResponseMessage() }));
+        Assert.IsFalse(ReportingTokenGenerator.ShouldIncludeReportingToken(new Message { CommentMessage = new Message.Types.CommentMessage() }));
+        Assert.IsFalse(ReportingTokenGenerator.ShouldIncludeReportingToken(new Message { EncCommentMessage = new Message.Types.EncCommentMessage() }));
+        Assert.IsFalse(ReportingTokenGenerator.ShouldIncludeReportingToken(new Message
+        {
+            ProtocolMessage = new Message.Types.ProtocolMessage { Type = Message.Types.ProtocolMessage.Types.Type.Revoke }
+        }));
+        Assert.IsTrue(ReportingTokenGenerator.ShouldIncludeReportingToken(new Message
+        {
+            ProtocolMessage = new Message.Types.ProtocolMessage { Type = Message.Types.ProtocolMessage.Types.Type.MessageEdit }
+        }));
+
+        // 2. EditedMessage (field 58) is extracted in V2, unlike BotInvokeMessage (field 67)
+        var edited = new Message
+        {
+            EditedMessage = new Message.Types.FutureProofMessage
+            {
+                Message = new Message { Conversation = "edited text" }
+            }
+        };
+        ReportingTokenResult? editedRes = ReportingTokenGenerator.Generate(edited, "MSG-EDIT", sender, remote, secret, version: 2);
+        Assert.IsNotNull(editedRes);
+
+        // 3. Version gating: ContactMessage (field 4) has minVersion=2
+        var contact = new Message { ContactMessage = new Message.Types.ContactMessage { DisplayName = "Alice" } };
+        Assert.IsNull(ReportingTokenGenerator.Generate(contact, "MSG-C1", sender, remote, secret, version: 1));
+        Assert.IsNotNull(ReportingTokenGenerator.Generate(contact, "MSG-C2", sender, remote, secret, version: 2));
+
+        // 4. V3 exclusion mode: strips SenderKeyDistributionMessage (2) & MessageContextInfo.MessageSecret (35.1)
+        var msgWithContextA = new Message
+        {
+            Conversation = "hello v3",
+            SenderKeyDistributionMessage = new Message.Types.SenderKeyDistributionMessage { GroupId = "g1" },
+            MessageContextInfo = new MessageContextInfo { MessageSecret = Google.Protobuf.ByteString.CopyFrom(secret) },
+        };
+        var msgWithContextB = new Message
+        {
+            Conversation = "hello v3",
+        };
+        ReportingTokenResult? v3A = ReportingTokenGenerator.Generate(msgWithContextA, "MSG-V3", sender, remote, secret, version: 3);
+        ReportingTokenResult? v3B = ReportingTokenGenerator.Generate(msgWithContextB, "MSG-V3", sender, remote, secret, version: 3);
+        Assert.IsNotNull(v3A);
+        Assert.IsNotNull(v3B);
+        Assert.AreEqual(3, v3A.Version);
+        // Note: msgWithContextA has empty framed MessageContextInfo (tag 35 + len 0) when subfield 1 is excluded, matching WAWebReportingTokenContent.
+        byte[]? contentA = ReportingTokenGenerator.CalculateReportingTokenContent(msgWithContextA.ToByteArray(), 3);
+        byte[]? contentB = ReportingTokenGenerator.CalculateReportingTokenContent(msgWithContextB.ToByteArray(), 3);
+        Assert.IsNotNull(contentA);
+        Assert.IsNotNull(contentB);
+        Assert.IsTrue(contentA.Length > contentB.Length);
+    }
+
+    [TestMethod]
     public void MediaRetryCrypto_RoundTrips_MatchesLiveWebCrypto_And_RejectsWrongStanzaId()
     {
         // Live web.whatsapp.com WebCrypto AES-256-GCM vector verified on pageId: 1
@@ -272,6 +334,7 @@ public sealed class FramingReportingAndRetryProtocolTests
             participant: Jid.PnDevice("15551234567", 1),
             localKeys: bundle,
             hideFailedDecrypt: true);
+        Assert.AreEqual("4", retryReceipt.GetChild("meta")?.GetAttr("mode"));
 
         ParsedReceiptStanza? parsed = RetryAndMediaRetryStanzas.ParseIncomingReceipt(new Node(
             "receipt",
@@ -289,6 +352,85 @@ public sealed class FramingReportingAndRetryProtocolTests
         Assert.AreEqual(9001u, parsed.RegistrationId);
         Assert.IsNotNull(parsed.RetryKeyBundle);
         Assert.AreEqual(5u, parsed.RetryKeyBundle.PreKeyId);
+
+        // Newsletter view receipt uses <item server_id="..."/>
+        ParsedReceiptStanza? parsedView = RetryAndMediaRetryStanzas.ParseIncomingReceipt(new Node(
+            "receipt",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "VIEW-1",
+                ["from"] = Jid.Parse("120363000000000001@newsletter"),
+                ["type"] = "view"
+            },
+            new[] { new Node("list", new[] { new Node("item", new Dictionary<string, NodeValue> { ["server_id"] = "42" }) }) }));
+        Assert.IsNotNull(parsedView);
+        CollectionAssert.AreEqual(new[] { "42" }, parsedView.AdditionalMessageIds.ToArray());
+
+        // Aggregated group receipt with <participants message_id="..."><user type="read-self" t="..."/></participants>
+        ParsedReceiptStanza? parsedAgg = RetryAndMediaRetryStanzas.ParseIncomingReceipt(new Node(
+            "receipt",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "AGG-1",
+                ["from"] = Jid.Parse("120363000000000001@g.us"),
+                ["t"] = "1700000100"
+            },
+            new[]
+            {
+                new Node("participants", new Dictionary<string, NodeValue> { ["message_id"] = "GRP-MSG-1" }, new[]
+                {
+                    new Node("user", new Dictionary<string, NodeValue> { ["jid"] = Jid.LidDevice("100000000000001", 0), ["type"] = "read-self", ["t"] = "1700000250" }),
+                    new Node("user", new Dictionary<string, NodeValue> { ["jid"] = Jid.LidDevice("100000000000099", 0), ["type"] = "read", ["t"] = "1700000240" })
+                })
+            }));
+        Assert.IsNotNull(parsedAgg);
+        Assert.AreEqual("delivery", parsedAgg.Type);
+        CollectionAssert.AreEqual(new[] { "GRP-MSG-1" }, parsedAgg.AdditionalMessageIds.ToArray());
+        Assert.IsNotNull(parsedAgg.ParticipantReceipts);
+        Assert.AreEqual(2, parsedAgg.ParticipantReceipts.Count);
+        Assert.AreEqual("read-self", parsedAgg.ParticipantReceipts[0].Type);
+        Assert.AreEqual(1700000250L, parsedAgg.ParticipantReceipts[0].TimestampSeconds);
+
+        // enc_rekey_retry with <retry/> missing count defaults to 0 and still parses <keys>
+        Node encRekeyContent = new(
+            "receipt",
+            new Dictionary<string, NodeValue>(),
+            new Node[]
+            {
+                new("retry", new Dictionary<string, NodeValue> { ["id"] = "MSG-REKEY-1", ["t"] = "1700000100", ["v"] = "1" }),
+                new("registration", StanzaBuilder.EncodeUInt32BigEndian(9001)),
+                retryReceipt.GetChild("keys")!
+            });
+        ParsedReceiptStanza? parsedRekey = RetryAndMediaRetryStanzas.ParseIncomingReceipt(new Node(
+            "receipt",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "MSG-REKEY-1",
+                ["from"] = Jid.Parse("120363001@g.us"),
+                ["participant"] = Jid.PnDevice("15551234567", 1),
+                ["type"] = "enc_rekey_retry"
+            },
+            encRekeyContent.Content));
+        Assert.IsNotNull(parsedRekey);
+        Assert.AreEqual(0, parsedRekey.RetryCount);
+        Assert.IsNotNull(parsedRekey.RetryKeyBundle);
+
+        // MediaRetry notification rejects non-notification tag and reads participant from notification
+        Assert.IsNull(RetryAndMediaRetryStanzas.ParseMediaRetryNotification(new Node(
+            "receipt",
+            new Dictionary<string, NodeValue> { ["id"] = "MR-1", ["from"] = Jid.Parse("15551110000@s.whatsapp.net") },
+            new[] { new Node("error", new Dictionary<string, NodeValue> { ["code"] = "1" }) })));
+        ParsedMediaRetryNotification? parsedMediaParticipant = RetryAndMediaRetryStanzas.ParseMediaRetryNotification(new Node(
+            "notification",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "MR-2",
+                ["from"] = Jid.Parse("15551110000@s.whatsapp.net"),
+                ["participant"] = Jid.PnDevice("15551110000", 1)
+            },
+            new[] { new Node("error", new Dictionary<string, NodeValue> { ["code"] = "1" }) }));
+        Assert.IsNotNull(parsedMediaParticipant);
+        Assert.AreEqual(Jid.PnDevice("15551110000", 1), parsedMediaParticipant.RmrParticipant);
 
         // Decode live WAWap.encodeStanza wire bytes from web.whatsapp.com
         Node liveDm = new BinaryDecoder(BinaryPacker.Unpack(Convert.FromHexString(
@@ -324,6 +466,75 @@ public sealed class FramingReportingAndRetryProtocolTests
         Assert.AreEqual("15552220000@s.whatsapp.net", parsedLiveMediaErr.RmrJid?.ToString());
         Assert.AreEqual(3, parsedLiveMediaErr.EncPayload.Length);
         Assert.AreEqual(12, parsedLiveMediaErr.EncIv12.Length);
+    }
+
+    [TestMethod]
+    public void MessageStanzas_CanonicalClassificationAndMetaAndRetry_MatchWaWeb()
+    {
+        var groupMentionedImg = new Message
+        {
+            GroupMentionedMessage = new Message.Types.FutureProofMessage
+            {
+                Message = new Message { ImageMessage = new Message.Types.ImageMessage { Caption = "hi" } }
+            }
+        };
+        Assert.AreEqual("media", MessageStanzas.ClassifyStanzaType(groupMentionedImg));
+        Assert.AreEqual("image", MessageStanzas.ClassifyMediaType(groupMentionedImg));
+
+        var statusNotify = new Message { StatusNotificationMessage = new Message.Types.StatusNotificationMessage() };
+        Assert.AreEqual("text", MessageStanzas.ClassifyStanzaType(statusNotify));
+        Assert.IsTrue(MessageStanzas.ShouldHideDecryptFail(statusNotify));
+
+        var ptv = new Message { PtvMessage = new Message.Types.VideoMessage { Seconds = 5 } };
+        Assert.AreEqual("media", MessageStanzas.ClassifyStanzaType(ptv));
+        Assert.AreEqual("ptv", MessageStanzas.ClassifyMediaType(ptv));
+
+        var liveLoc = new Message { LocationMessage = new Message.Types.LocationMessage { IsLive = true } };
+        Assert.AreEqual("livelocation", MessageStanzas.ClassifyMediaType(liveLoc));
+
+        var album = new Message { AlbumMessage = new Message.Types.AlbumMessage { ExpectedImageCount = 2 } };
+        Assert.AreEqual("media", MessageStanzas.ClassifyStanzaType(album));
+        Assert.AreEqual("collection", MessageStanzas.ClassifyMediaType(album));
+
+        var stickerPack = new Message { StickerPackMessage = new Message.Types.StickerPackMessage { Name = "Pack" } };
+        Assert.AreEqual("sticker_pack", MessageStanzas.ClassifyMediaType(stickerPack));
+
+        var music = new Message { MusicMessage = new Message.Types.MusicMessage() };
+        Assert.AreEqual("music", MessageStanzas.ClassifyMediaType(music));
+
+        var eventInvite = new Message { EventInviteMessage = new Message.Types.EventInviteMessage() };
+        Assert.AreEqual("url", MessageStanzas.ClassifyMediaType(eventInvite));
+        Assert.AreEqual("event_invitation", MessageStanzas.InferMetaNode(eventInvite)?.GetAttr("context_source"));
+
+        var pollSnapshot = new Message { PollResultSnapshotMessage = new Message.Types.PollResultSnapshotMessage { Name = "Poll" } };
+        Assert.AreEqual("result_snapshot", MessageStanzas.InferMetaNode(pollSnapshot)?.GetAttr("polltype"));
+
+        var pollEdit = new Message
+        {
+            SecretEncryptedMessage = new Message.Types.SecretEncryptedMessage
+            {
+                SecretEncType = Message.Types.SecretEncryptedMessage.Types.SecretEncType.PollEdit
+            }
+        };
+        Assert.AreEqual("edit", MessageStanzas.InferMetaNode(pollEdit)?.GetAttr("polltype"));
+
+        Assert.IsTrue(MessageStanzas.ShouldHideDecryptFail(new Message { EditedMessage = new Message.Types.FutureProofMessage() }));
+        Assert.IsTrue(MessageStanzas.ShouldHideDecryptFail(new Message { ConditionalRevealMessage = new Message.Types.ConditionalRevealMessage() }));
+        Assert.IsTrue(MessageStanzas.ShouldHideDecryptFail(new Message
+        {
+            ProtocolMessage = new Message.Types.ProtocolMessage { Type = Message.Types.ProtocolMessage.Types.Type.MessageUnschedule }
+        }));
+
+        Node statusRetry = MessageStanzas.BuildRetryResendStanza(
+            "STATUS-RETRY-1",
+            Jid.Parse("status@broadcast"),
+            Jid.PnDevice("15551234567", 1),
+            "pkmsg",
+            [1, 2, 3],
+            "text",
+            retryCount: 1);
+        Assert.AreEqual("status@broadcast", statusRetry.GetAttr("to"));
+        Assert.AreEqual("15551234567:1@s.whatsapp.net", statusRetry.GetAttr("participant"));
     }
 
     [TestMethod]

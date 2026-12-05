@@ -37,7 +37,10 @@ public sealed record IncomingMessageStanza(
     Jid? MetaTargetChatJid = null,
     BotStanzaInfo? BotInfo = null)
 {
-    public Jid ChatJid => Recipient is { User.Length: > 0 } r ? r.ToNonAd() : From.ToNonAd();
+    public Jid ChatJid =>
+        Recipient is { User.Length: > 0 } r ? r.ToNonAd() :
+        From.Server == Server.Broadcast && !string.Equals(From.User, "status", StringComparison.Ordinal) && Participant is { User.Length: > 0 } p ? p.ToNonAd() :
+        From.ToNonAd();
     public Jid SenderDeviceJid => Participant ?? From;
 }
 
@@ -60,6 +63,15 @@ public static class MessageStanzas
             if (cur.DocumentWithCaptionMessage?.Message is { } dwc) { cur = dwc; continue; }
             if (cur.LottieStickerMessage?.Message is { } ls) { cur = ls; continue; }
             if (cur.GroupStatusMessageV2?.Message is { } gs2) { cur = gs2; continue; }
+            if (cur.GroupStatusMessage?.Message is { } gs) { cur = gs; continue; }
+            if (cur.GroupMentionedMessage?.Message is { } gmm) { cur = gmm; continue; }
+            if (cur.GroupStatusMentionMessage?.Message is { } gsmm) { cur = gsmm; continue; }
+            if (cur.StatusMentionMessage?.Message is { } smm) { cur = smm; continue; }
+            if (cur.AssociatedChildMessage?.Message is { } acm) { cur = acm; continue; }
+            if (cur.PollCreationOptionImageMessage?.Message is { } pcoim) { cur = pcoim; continue; }
+            if (cur.QuestionMessage?.Message is { } qm) { cur = qm; continue; }
+            if (cur.QuestionReplyMessage?.Message is { } qrm) { cur = qrm; continue; }
+            if (cur.LimitSharingMessage?.Message is { } lsm) { cur = lsm; continue; }
             if (cur.SpoilerMessage?.Message is { } sp) { cur = sp; continue; }
             if (cur.NewsletterScheduledMessage?.Message is { } nsm) { cur = nsm; continue; }
             if (cur.NewsletterAdminProfileMessage?.Message is { } nap) { cur = nap; continue; }
@@ -120,7 +132,7 @@ public static class MessageStanzas
             || m.StatusQuestionAnswerMessage is not null
             || m.StatusStickerInteractionMessage is not null
             || m.StatusQuotedMessage is not null
-            || m.AlbumMessage is not null
+            || m.StatusNotificationMessage is not null
             || m.NewsletterAdminInviteMessage is not null
             || m.NewsletterFollowerInviteMessageV2 is not null
             || m.RichResponseMessage is not null
@@ -147,6 +159,11 @@ public static class MessageStanzas
         if (m.AudioMessage is not null) return "audio";
         if (m.DocumentMessage is not null) return "document";
         if (m.StickerMessage is not null) return "sticker";
+        if (m.StickerPackMessage is not null) return "sticker_pack";
+        if (m.PtvMessage is not null) return "ptv";
+        if (m.InstantImageMessage is not null) return "instant_image";
+        if (m.InstantVideoMessage is not null) return "instant_video";
+        if (m.LocationMessage is { IsLive: true }) return "livelocation";
         if (m.LocationMessage is not null) return "location";
         if (m.LiveLocationMessage is not null) return "livelocation";
         if (m.ContactMessage is not null) return "vcard";
@@ -158,9 +175,11 @@ public static class MessageStanzas
         if (m.OrderMessage is not null) return "order";
         if (m.ProductMessage is not null) return "product";
         if (m.InteractiveResponseMessage is not null) return "native_flow_response";
-        if (m.ExtendedTextMessage is { MatchedText.Length: > 0 }) return "url";
-        if (m.GroupInviteMessage is not null) return "url";
+        if (m.ExtendedTextMessage is { HasMatchedText: true } ext && !string.IsNullOrWhiteSpace(ext.MatchedText)) return "url";
+        if (m.GroupInviteMessage is not null || m.EventInviteMessage is not null) return "url";
         if (m.MessageHistoryBundle is not null) return "group_history";
+        if (m.MusicMessage is not null) return "music";
+        if (m.AlbumMessage is not null) return "collection";
         return null;
     }
 
@@ -177,6 +196,15 @@ public static class MessageStanzas
             || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.EphemeralSyncResponse
             || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.RequestWelcomeMessage
             || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.BotFeedbackMessage
+            || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.MessageUnschedule
+            || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.AiMetadataOperation
+            || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.GroupRootKeyRequest
+            || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.MembershipFormKeyFingerprintVerification
+            || m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.GroupRootKeyShare
+            || m.ProtocolMessage?.EditedMessage is not null
+            || m.EditedMessage is not null
+            || m.ConditionalRevealMessage is not null
+            || m.StatusNotificationMessage is not null
             || m.MessageHistoryNotice is not null
             || m.ReactionMessage is not null
             || m.EncReactionMessage is not null
@@ -202,7 +230,16 @@ public static class MessageStanzas
         {
             metaAttrs["polltype"] = "vote";
         }
-        else if (m.EventMessage is not null)
+        else if (m.PollResultSnapshotMessage is not null || m.PollResultSnapshotMessageV3 is not null)
+        {
+            metaAttrs["polltype"] = "result_snapshot";
+        }
+        else if (m.SecretEncryptedMessage?.SecretEncType == Message.Types.SecretEncryptedMessage.Types.SecretEncType.PollEdit)
+        {
+            metaAttrs["polltype"] = "edit";
+        }
+
+        if (m.EventMessage is not null)
         {
             metaAttrs["event_type"] = "creation";
         }
@@ -214,10 +251,24 @@ public static class MessageStanzas
         {
             metaAttrs["event_type"] = "edit";
         }
-        else if (m.ProtocolMessage?.MemberLabel is { } ml)
+
+        if (m.EventInviteMessage is not null)
+        {
+            metaAttrs["context_source"] = "event_invitation";
+        }
+
+        if (m.ProtocolMessage?.MemberLabel is { } ml)
         {
             metaAttrs["appdata"] = "member_tag";
             metaAttrs["tag_reason"] = string.IsNullOrEmpty(ml.Label) ? "user_delete" : "user_update";
+        }
+        else if (m.ProtocolMessage?.Type == Message.Types.ProtocolMessage.Types.Type.EphemeralSyncResponse)
+        {
+            metaAttrs["appdata"] = "default";
+        }
+        else if (m.MessageHistoryNotice is not null)
+        {
+            metaAttrs["appdata"] = "group_history";
         }
 
         return metaAttrs.Count > 0 ? new Node("meta", metaAttrs) : null;
@@ -536,7 +587,7 @@ public static class MessageStanzas
             ["type"] = stanzaType
         };
 
-        if (toChatJid.IsGroup())
+        if (toChatJid.IsGroup() || toChatJid.Server == Server.Broadcast)
         {
             attrs["to"] = toChatJid.ToNonAd();
             attrs["participant"] = targetDeviceJid;

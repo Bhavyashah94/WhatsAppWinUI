@@ -58,6 +58,18 @@ public sealed class BusinessBlocklistAndLabelsProtocolTests
         Assert.AreEqual(2, notifItems.Count);
         Assert.IsTrue(notifItems[0].Blocked);
         Assert.IsFalse(notifItems[1].Blocked);
+
+        Node accountSyncNotif = new("notification", new Dictionary<string, NodeValue> { ["type"] = "account_sync" }, new[]
+        {
+            new Node("blocklist", new[]
+            {
+                new Node("item", new Dictionary<string, NodeValue> { ["jid"] = lid1, ["action"] = "block" })
+            })
+        });
+        var accountSyncItems = BlocklistIq.ParseBlocklistNotification(accountSyncNotif);
+        Assert.AreEqual(1, accountSyncItems.Count);
+        Assert.AreEqual(lid1, accountSyncItems[0].Jid);
+        Assert.IsTrue(accountSyncItems[0].Blocked);
     }
 
     [TestMethod]
@@ -184,5 +196,40 @@ public sealed class BusinessBlocklistAndLabelsProtocolTests
 
         Message orderMsg = RichMessageBuilders.BuildOrderMessage("ord-99", "tok-99", bizJid, 2, totalAmount1000: 3980, totalCurrencyCode: "USD", orderTitle: "Order #99");
         Assert.AreEqual("ord-99", Message.Parser.ParseFrom(orderMsg.ToByteArray()).OrderMessage.OrderId);
+
+        // Owner catalog response uses "availability" instead of "product_availability"
+        using JsonDocument ownerCatalogDoc = JsonDocument.Parse("""
+            {
+              "xfb_whatsapp_catalog": {
+                "product_catalog": {
+                  "products": [
+                    {
+                      "id": "prod-owner-1",
+                      "name": "Owner Roast",
+                      "availability": "OUT_OF_STOCK"
+                    }
+                  ]
+                }
+              }
+            }
+            """);
+        BusinessCatalog ownerCatalog = BusinessStanzas.ParseCatalogResponse(ownerCatalogDoc.RootElement);
+        Assert.AreEqual(1, ownerCatalog.Products.Count);
+        Assert.AreEqual("OUT_OF_STOCK", ownerCatalog.Products[0].Availability);
+
+        // Order response with null products array yields empty list
+        using JsonDocument orderNullProductsDoc = JsonDocument.Parse("""
+            {
+              "xwa_checkout_get_order_info": {
+                "order": {
+                  "products": null,
+                  "creation_time_stamp": 1710000000
+                }
+              }
+            }
+            """);
+        BusinessOrder emptyOrder = BusinessStanzas.ParseOrderResponse(orderNullProductsDoc.RootElement);
+        Assert.AreEqual(0, emptyOrder.Products.Count);
+        Assert.AreEqual(1710000000L, emptyOrder.CreationTimestampSeconds);
     }
 }

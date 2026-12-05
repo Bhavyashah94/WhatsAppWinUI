@@ -87,6 +87,8 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
     private CallClient? _activeCalls;
     private long _generation;
     private int _disposed;
+    private readonly SemaphoreSlim _pendingHistoryDrainGate = new(1, 1);
+    private int _pendingHistoryDrainPending;
 
     public ConnectionOrchestrator(
         IWhatsAppBackend backend,
@@ -337,16 +339,26 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                 iqClient: iqClient);
             Volatile.Write(ref _activePairing, pairing);
 
+            MessageSender? messageSender = null;
             if (_options.HttpClient is { } http)
             {
-                syncd = new SyncdCoordinator(_backend, http, iqClient, EmitEventAsync);
+                syncd = new SyncdCoordinator(
+                    _backend,
+                    http,
+                    iqClient,
+                    EmitEventAsync,
+                    coexOptions: new SyncdCoexOptions(BatchedOrphanApply: true),
+                    onMissingSyncKeys: (keyIds, token) =>
+                        messageSender is not null
+                            ? messageSender.RequestAppStateSyncKeysAsync(keyIds, ct: token)
+                            : Task.CompletedTask);
                 Volatile.Write(ref _activeSyncd, syncd);
             }
 
             var mediaTransfer = _options.HttpClient is { } mediaHttp
                 ? new MediaTransferClient(iqClient, mediaHttp, _options.TimeProvider)
                 : null;
-            var historySync = new HistorySyncCoordinator(_backend, _lidPnCache, mediaTransfer, EmitEventAsync);
+            var historySync = new HistorySyncCoordinator(_backend, _lidPnCache, mediaTransfer, EmitEventAsync, socket, credentials);
             var usync = new UsyncClient(iqClient, _backend, _lidPnCache, _options.TimeProvider);
             var preKeyFetcher = new PreKeyFetchClient(iqClient, _backend, _lidPnCache, credentials);
             var retryCoordinator = new RetryCoordinator(socket, _backend, preKeyFetcher, _lidPnCache, credentials, EmitEventAsync);
@@ -357,21 +369,16 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                     {
                         try
                         {
-                            await syncd.SyncCollectionsAsync(
-                                [
-                                    AppStateCollections.CriticalBlock,
-                                    AppStateCollections.CriticalUnblockLow,
-                                    AppStateCollections.RegularHigh,
-                                    AppStateCollections.Regular,
-                                    AppStateCollections.RegularLow
-                                ],
-                                ct: sessionStopCts.Token).ConfigureAwait(false);
+                            await syncd.FlushOrphanPatchesAsync(sessionStopCts.Token).ConfigureAwait(false);
                         }
-                        catch
+                        catch (Exception ex) when (ex is not OperationCanceledException)
                         {
-                            // Syncd retries on next account_sync dirty bit or reconnect.
                         }
-                    });
+                        await SyncStandardAppStateCollectionsAsync(
+                            syncd,
+                            onlyMissingBaseline: false,
+                            sessionStopCts.Token).ConfigureAwait(false);
+                    }, sessionStopCts.Token);
                     return Task.CompletedTask;
                 }
                 : null;
@@ -385,9 +392,10 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                 _options.TimeProvider,
                 historySync,
                 mediaTransfer,
-                onAppStateKeysSaved);
-            var messageSender = new MessageSender(socket, usync, preKeyFetcher, _backend, _lidPnCache, credentials, retryCoordinator, _options.TimeProvider, _options.HttpClient);
-            var presenceClient = new PresenceClient(socket, _backend, credentials, EmitEventAsync);
+                onAppStateKeysSaved,
+                () => SchedulePendingHistorySyncDrain(historySync, gen, sessionStopCts.Token));
+            messageSender = new MessageSender(socket, usync, preKeyFetcher, _backend, _lidPnCache, credentials, retryCoordinator, _options.TimeProvider, _options.HttpClient, mediaTransfer);
+            var presenceClient = new PresenceClient(socket, _backend, credentials, EmitEventAsync, _options.TimeProvider);
             var pdoHistory = new PdoHistoryClient(_backend, messageSender, credentials);
             var mexClient = new MexClient(iqClient);
             var groupClient = new GroupClient(iqClient, mexClient, messageSender, _backend, _lidPnCache, emitEvent: EmitEventAsync, timeProvider: _options.TimeProvider);
@@ -559,14 +567,13 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                         credentials.Pn?.ToString() ?? string.Empty,
                         credentials.Lid?.ToString())).ConfigureAwait(false);
 
-                    if (_options.AutoSendActiveIq || _options.AutoUploadPreKeys)
-                    {
-                        _ = Task.Run(() => RunPostLoginInitializationAsync(
-                            iqClient,
-                            credentials,
-                            gen,
-                            sessionStopCts.Token));
-                    }
+                    _ = Task.Run(() => RunPostLoginInitializationAsync(
+                        iqClient,
+                        historySync,
+                        syncd,
+                        credentials,
+                        gen,
+                        sessionStopCts.Token));
 
                     if (_options.ExternalHandlers?.OnSuccess is { } ext)
                     {
@@ -599,11 +606,14 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                         await EmitEventAsync(new DisconnectedEvent("TempBanned", WillReconnect: false)).ConfigureAwait(false);
                         SignalDisconnect(new SessionOutcome("TempBanned", StopReconnect: true));
                     }
-                    else if (failure.Reason == ConnectFailureReason.ClientOutdated)
+                    else if (failure.Reason is ConnectFailureReason.ClientOutdated or ConnectFailureReason.BadUserAgent)
                     {
+                        string reasonLabel = failure.Reason == ConnectFailureReason.BadUserAgent
+                            ? "BadUserAgent"
+                            : "ClientOutdated";
                         await EmitEventAsync(new ClientOutdatedEvent(failure.Message)).ConfigureAwait(false);
-                        await EmitEventAsync(new DisconnectedEvent("ClientOutdated", WillReconnect: false)).ConfigureAwait(false);
-                        SignalDisconnect(new SessionOutcome("ClientOutdated", StopReconnect: true));
+                        await EmitEventAsync(new DisconnectedEvent(reasonLabel, WillReconnect: false)).ConfigureAwait(false);
+                        SignalDisconnect(new SessionOutcome(reasonLabel, StopReconnect: true));
                     }
                     else if (failure.ShouldReconnect)
                     {
@@ -661,8 +671,16 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                             SignalDisconnect(new SessionOutcome("ServiceUnavailable503", StopReconnect: false));
                             break;
 
+                        case StreamErrorKind.XmlNotWellFormed:
+                        case StreamErrorKind.Other:
+                        case StreamErrorKind.Code when int.TryParse(info.Code, out int errCode) && errCode >= 500:
+                            await EmitEventAsync(new StreamErrorEvent(info.Code, info.Kind.ToString())).ConfigureAwait(false);
+                            SignalDisconnect(new SessionOutcome($"StreamError:{info.Code ?? info.Kind.ToString()}", StopReconnect: false));
+                            break;
+
                         default:
                             await EmitEventAsync(new StreamErrorEvent(info.Code, info.Kind.ToString())).ConfigureAwait(false);
+                            SignalDisconnect(new SessionOutcome($"StreamError:{info.Code ?? info.Kind.ToString()}", StopReconnect: false));
                             break;
                     }
 
@@ -862,8 +880,46 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
         }
     }
 
+    private static readonly string[] StandardAppStateCollections =
+    [
+        AppStateCollections.CriticalBlock,
+        AppStateCollections.CriticalUnblockLow,
+        AppStateCollections.RegularHigh,
+        AppStateCollections.Regular,
+        AppStateCollections.RegularLow
+    ];
+
+    private async Task SyncStandardAppStateCollectionsAsync(
+        SyncdCoordinator syncd,
+        bool onlyMissingBaseline,
+        CancellationToken sessionToken)
+    {
+        var toSync = new List<string>(StandardAppStateCollections.Length);
+        foreach (string col in StandardAppStateCollections)
+        {
+            if (onlyMissingBaseline)
+            {
+                var (ver, _) = await _backend.AppSync.GetCollectionStateAsync(col, sessionToken).ConfigureAwait(false);
+                if (ver > 0)
+                {
+                    continue;
+                }
+            }
+            toSync.Add(col);
+        }
+
+        if (toSync.Count == 0)
+        {
+            return;
+        }
+
+        await syncd.SyncCollectionsResilientAsync(toSync, ct: sessionToken).ConfigureAwait(false);
+    }
+
     private async Task RunPostLoginInitializationAsync(
         IqClient iqClient,
+        HistorySyncCoordinator historySync,
+        SyncdCoordinator? syncd,
         DeviceCredentials credentials,
         long expectedGeneration,
         CancellationToken sessionToken)
@@ -906,6 +962,88 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                 // Pre-key upload retries on next login/session.
             }
         }
+
+        if (!sessionToken.IsCancellationRequested && Volatile.Read(ref _generation) == expectedGeneration)
+        {
+            await DrainPendingHistorySyncSerializedAsync(historySync, expectedGeneration, sessionToken).ConfigureAwait(false);
+        }
+
+        if (_options.AutoSyncAppState
+            && syncd is not null
+            && !sessionToken.IsCancellationRequested
+            && Volatile.Read(ref _generation) == expectedGeneration)
+        {
+            try
+            {
+                if (await _backend.AppSync.GetLatestSyncKeyIdAsync(sessionToken).ConfigureAwait(false) is not null)
+                {
+                    await SyncStandardAppStateCollectionsAsync(
+                        syncd,
+                        onlyMissingBaseline: false,
+                        sessionToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    private void SchedulePendingHistorySyncDrain(
+        HistorySyncCoordinator historySync,
+        long expectedGeneration,
+        CancellationToken sessionToken)
+    {
+        if (Interlocked.Exchange(ref _pendingHistoryDrainPending, 1) == 1)
+        {
+            return;
+        }
+
+        _ = Task.Run(() => DrainPendingHistorySyncSerializedAsync(historySync, expectedGeneration, sessionToken));
+    }
+
+    private async Task DrainPendingHistorySyncSerializedAsync(
+        HistorySyncCoordinator historySync,
+        long expectedGeneration,
+        CancellationToken sessionToken)
+    {
+        try
+        {
+            await _pendingHistoryDrainGate.WaitAsync(sessionToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Interlocked.Exchange(ref _pendingHistoryDrainPending, 0);
+            return;
+        }
+
+        try
+        {
+            do
+            {
+                Interlocked.Exchange(ref _pendingHistoryDrainPending, 0);
+                if (sessionToken.IsCancellationRequested || Volatile.Read(ref _generation) != expectedGeneration)
+                {
+                    break;
+                }
+
+                try
+                {
+                    await historySync.DrainPendingAsync(sessionToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Remaining pending chunks stay persisted for next session.
+                }
+            }
+            while (Volatile.Read(ref _pendingHistoryDrainPending) == 1
+                && !sessionToken.IsCancellationRequested
+                && Volatile.Read(ref _generation) == expectedGeneration);
+        }
+        finally
+        {
+            _pendingHistoryDrainGate.Release();
+        }
     }
 
     private async Task CleanDirtyBitAsync(
@@ -931,19 +1069,14 @@ public sealed class ConnectionOrchestrator : IAsyncDisposable
                 return;
             }
 
-            if (string.Equals(bit.Type, DirtyBitsIq.TypeAccountSync, StringComparison.Ordinal)
+            if (bit.Type is DirtyBitsIq.TypeAccountSync or DirtyBitsIq.TypeSyncdAppState
                 && syncd is not null
                 && _options.AutoSyncAppState)
             {
-                await syncd.SyncCollectionsAsync(
-                    [
-                        AppStateCollections.CriticalBlock,
-                        AppStateCollections.CriticalUnblockLow,
-                        AppStateCollections.RegularHigh,
-                        AppStateCollections.Regular,
-                        AppStateCollections.RegularLow
-                    ],
-                    ct: sessionToken).ConfigureAwait(false);
+                await SyncStandardAppStateCollectionsAsync(
+                    syncd,
+                    onlyMissingBaseline: false,
+                    sessionToken).ConfigureAwait(false);
             }
 
             string id = iqClient.NextRequestId();

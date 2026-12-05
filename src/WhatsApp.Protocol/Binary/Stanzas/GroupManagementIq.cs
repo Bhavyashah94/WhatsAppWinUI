@@ -378,19 +378,7 @@ public static class GroupManagementIq
 
         foreach (GroupParticipantOptions p in options.Participants)
         {
-            var pAttrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["jid"] = p.Jid };
-            if (p.Jid.IsLid() && p.PhoneNumber is Jid pn)
-            {
-                pAttrs["phone_number"] = pn;
-            }
-            if (p.PrivacyToken is { Length: > 0 } priv)
-            {
-                children.Add(new Node("participant", pAttrs, new[] { new Node("privacy", Convert.ToHexStringLower(priv)) }));
-            }
-            else
-            {
-                children.Add(new Node("participant", pAttrs));
-            }
+            children.Add(BuildParticipantNode(p));
         }
 
         if (options.EphemeralExpirationSeconds is uint exp)
@@ -528,15 +516,7 @@ public static class GroupManagementIq
         var pNodes = new List<Node>(participants.Count);
         foreach (GroupParticipantOptions p in participants)
         {
-            var attrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["jid"] = p.Jid.ToNonAd() };
-            if (p.PrivacyToken is { Length: > 0 } priv)
-            {
-                pNodes.Add(new Node("participant", attrs, new[] { new Node("privacy", Convert.ToHexStringLower(priv)) }));
-            }
-            else
-            {
-                pNodes.Add(new Node("participant", attrs));
-            }
+            pNodes.Add(BuildParticipantNode(p));
         }
         return StanzaBuilder.Iq(iqId, "set", Xmlns, groupJid.ToNonAd(), new Node("add", null, pNodes));
     }
@@ -1044,6 +1024,20 @@ public static class GroupManagementIq
             }
             dest.Add(parsed);
         }
+    }
+
+    private static Node BuildParticipantNode(GroupParticipantOptions p)
+    {
+        var attrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["jid"] = p.Jid.ToNonAd() };
+        if (p.Jid.IsLid() && p.PhoneNumber is Jid pn)
+        {
+            attrs["phone_number"] = pn.ToNonAd();
+        }
+        if (p.PrivacyToken is { Length: > 0 } priv)
+        {
+            return new Node("participant", attrs, new[] { new Node("privacy", new NodeContent.BytesContent(priv)) });
+        }
+        return new Node("participant", attrs);
     }
 
     private static Node BuildParticipantActionIq(string iqId, Jid groupJid, string action, IReadOnlyList<Jid> participants, bool includeLinkedGroups)

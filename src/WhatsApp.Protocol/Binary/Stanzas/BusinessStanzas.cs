@@ -584,31 +584,37 @@ public static class BusinessStanzas
     {
         JsonElement wrapper = RequireProp(data, "xwa_checkout_get_order_info", JsonValueKind.Object);
         JsonElement order = RequireProp(wrapper, "order", JsonValueKind.Object);
-        JsonElement prodArr = RequireProp(order, "products", JsonValueKind.Array);
 
         var products = new List<BusinessOrderProduct>();
-        foreach (JsonElement p in prodArr.EnumerateArray())
+        if (order.TryGetProperty("products", out JsonElement prodArr) && prodArr.ValueKind != JsonValueKind.Null)
         {
-            if (p.ValueKind != JsonValueKind.Object)
+            if (prodArr.ValueKind != JsonValueKind.Array)
             {
-                throw new InvalidDataException("order.products entry is not an object.");
+                throw new InvalidDataException("Missing or invalid 'products' (expected Array).");
             }
-            string? currency = OptStr(p, "currency");
-            BusinessPrice? price = p.TryGetProperty("price", out JsonElement priceEl) ? ParsePrice(priceEl, currency) : null;
-            IReadOnlyList<BusinessProductImage> imgs = TryGetOptionalObject(p, "media", out JsonElement media)
-                ? ParseImages(media)
-                : Array.Empty<BusinessProductImage>();
-            IReadOnlyList<BusinessVariantProperty> variants = TryGetOptionalObject(p, "variant_info", out JsonElement vinfo)
-                ? ParseVariantProperties(vinfo)
-                : Array.Empty<BusinessVariantProperty>();
+            foreach (JsonElement p in prodArr.EnumerateArray())
+            {
+                if (p.ValueKind != JsonValueKind.Object)
+                {
+                    throw new InvalidDataException("order.products entry is not an object.");
+                }
+                string? currency = OptStr(p, "currency");
+                BusinessPrice? price = p.TryGetProperty("price", out JsonElement priceEl) ? ParsePrice(priceEl, currency) : null;
+                IReadOnlyList<BusinessProductImage> imgs = TryGetOptionalObject(p, "media", out JsonElement media)
+                    ? ParseImages(media)
+                    : Array.Empty<BusinessProductImage>();
+                IReadOnlyList<BusinessVariantProperty> variants = TryGetOptionalObject(p, "variant_info", out JsonElement vinfo)
+                    ? ParseVariantProperties(vinfo)
+                    : Array.Empty<BusinessVariantProperty>();
 
-            products.Add(new BusinessOrderProduct(
-                OptStr(p, "id"),
-                OptStr(p, "name"),
-                price,
-                OptInt64(p, "quantity"),
-                imgs,
-                variants));
+                products.Add(new BusinessOrderProduct(
+                    OptStr(p, "id"),
+                    OptStr(p, "name"),
+                    price,
+                    OptInt64(p, "quantity"),
+                    imgs,
+                    variants));
+            }
         }
 
         BusinessOrderPriceDetails? details = null;
@@ -695,7 +701,7 @@ public static class BusinessStanzas
             OptBool(p, "is_hidden"),
             OptBool(p, "is_sanctioned"),
             OptInt64(p, "max_available"),
-            OptStr(p, "product_availability"),
+            OptStr(p, "product_availability") ?? OptStr(p, "availability"),
             revStatus,
             canAppeal,
             OptBool(p, "belongs_to"),

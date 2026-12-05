@@ -106,7 +106,7 @@ public sealed class SframeSession
         }
 
         int headerLen = frame[^1];
-        if (headerLen < 3 || headerLen > frame.Length)
+        if (headerLen < 3 || headerLen > HeaderMaxSize || headerLen > frame.Length)
         {
             return new SframeDecryptResult(SframeDecryptStatus.Plaintext, frame.ToArray());
         }
@@ -114,7 +114,7 @@ public sealed class SframeSession
         int headerStart = frame.Length - headerLen;
         ReadOnlySpan<byte> header = frame[headerStart..];
         ReadOnlySpan<byte> ciphertext = frame[..headerStart];
-        if (ciphertext.Length < GcmTagSize + 1)
+        if (ciphertext.Length < GcmTagSize)
         {
             return new SframeDecryptResult(SframeDecryptStatus.Plaintext, frame.ToArray());
         }
@@ -144,7 +144,7 @@ public sealed class SframeSession
     {
         counter = 0;
         keyId = 0;
-        if (header.Length < 2 || header[^1] != header.Length)
+        if (header.Length < 3 || header.Length > HeaderMaxSize || header[^1] != header.Length)
         {
             return false;
         }
@@ -153,7 +153,7 @@ public sealed class SframeSession
         {
             return false;
         }
-        return TryReadVarint(body, next, out keyId, out _);
+        return TryReadVarint(body, next, out keyId, out int end) && end == body.Length;
     }
 
     private static byte[] EncryptGcm16Nonce(byte[] key16, byte[] iv16, ReadOnlySpan<byte> plaintext)
@@ -205,6 +205,10 @@ public sealed class SframeSession
         for (int i = offset; i < data.Length; i++)
         {
             byte b = data[i];
+            if (shift == 63 && (b & 0x7F) > 1)
+            {
+                return false;
+            }
             value |= (ulong)(b & 0x7F) << shift;
             nextOffset = i + 1;
             if ((b & 0x80) == 0)

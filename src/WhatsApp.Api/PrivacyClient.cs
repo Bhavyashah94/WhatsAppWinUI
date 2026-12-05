@@ -54,4 +54,35 @@ public sealed class PrivacyClient
         Node iq = PrivacyProtocol.BuildSetDefaultDisappearingMode(iqId, durationSeconds);
         _ = await _iqClient.SendIqAsync(iq, IqClient.DefaultTimeout, ct).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Issues <c>trusted_contact</c> privacy tokens for the specified user JIDs
+    /// (<c>WAWebSetPrivacyTokensJob.issuePrivacyToken</c>).
+    /// </summary>
+    public async Task IssuePrivacyTokensAsync(
+        IReadOnlyList<Jid> jids,
+        long? nowUnixSeconds = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(jids);
+        if (jids.Count == 0)
+        {
+            return;
+        }
+
+        long timestamp = nowUnixSeconds ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        string iqId = _iqClient.NextRequestId();
+        Node iq = TcTokenProtocol.BuildIssuePrivacyTokensIq(iqId, jids, timestamp);
+        _ = await _iqClient.SendIqAsync(iq, IqClient.DefaultTimeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Issues a <c>trusted_contact</c> privacy token for a single user JID
+    /// (<c>WAWebSetPrivacyTokensJob.issuePrivacyToken</c>).
+    /// </summary>
+    public Task IssuePrivacyTokenAsync(
+        Jid jid,
+        long? nowUnixSeconds = null,
+        CancellationToken ct = default) =>
+        IssuePrivacyTokensAsync([jid], nowUnixSeconds, ct);
 }

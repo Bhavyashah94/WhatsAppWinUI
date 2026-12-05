@@ -231,4 +231,74 @@ public sealed class CallSignalingOrchestrationTests
         Assert.IsTrue(callSignaling.ResolveShouldForceRelay());
         Assert.IsFalse(callSignaling.ResolveShouldForceRelay(perCallOverride: false));
     }
+
+    [TestMethod]
+    public async Task WaitingRoomRpc_ThrowsOnCallAckNackError_AndSucceedsOnZeroOrMissingError()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        DeviceCredentials creds = await backend.Device.LoadOrCreateAsync();
+        creds.Lid = Jid.LidDevice("100000000000001", 1);
+        await backend.Device.SaveAsync(creds);
+
+        await using var wire = new LocalWirePair();
+        var client = new CallSignalingClient(wire.Socket, creds, _ => ValueTask.CompletedTask);
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers
+        {
+            OnAck = (ack, _) =>
+            {
+                client.TryResolveCallAck(ack);
+                return ValueTask.CompletedTask;
+            }
+        });
+
+        Jid creator = Jid.Lid("100000000000001");
+        Jid guest = Jid.Lid("200000000000002");
+
+        // 1) ToggleWaitingRoomAsync with error="0" succeeds
+        Task toggleOk = client.ToggleWaitingRoomAsync("CALL-WR-1", creator, enabled: true);
+        Node toggleReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("ack", new Dictionary<string, NodeValue>
+        {
+            ["id"] = toggleReq.GetAttr("id")!,
+            ["class"] = "call",
+            ["type"] = "waiting_room_toggle",
+            ["error"] = "0"
+        }));
+        await toggleOk;
+
+        // 2) ToggleWaitingRoomAsync with error="403" throws InvalidDataException
+        Task toggleNack = client.ToggleWaitingRoomAsync("CALL-WR-1", creator, enabled: false);
+        Node toggleNackReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("ack", new Dictionary<string, NodeValue>
+        {
+            ["id"] = toggleNackReq.GetAttr("id")!,
+            ["class"] = "call",
+            ["type"] = "waiting_room_toggle",
+            ["error"] = "403"
+        }));
+        await Assert.ThrowsExceptionAsync<InvalidDataException>(() => toggleNack);
+
+        // 3) AdmitWaitingRoomUserAsync with error="404" throws InvalidDataException
+        Task admitNack = client.AdmitWaitingRoomUserAsync("CALL-WR-1", creator, guest);
+        Node admitReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("ack", new Dictionary<string, NodeValue>
+        {
+            ["id"] = admitReq.GetAttr("id")!,
+            ["class"] = "call",
+            ["type"] = "waiting_room_admit",
+            ["error"] = "404"
+        }));
+        await Assert.ThrowsExceptionAsync<InvalidDataException>(() => admitNack);
+
+        // 4) DenyWaitingRoomUserAsync without error succeeds
+        Task denyOk = client.DenyWaitingRoomUserAsync("CALL-WR-1", creator, guest);
+        Node denyReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("ack", new Dictionary<string, NodeValue>
+        {
+            ["id"] = denyReq.GetAttr("id")!,
+            ["class"] = "call",
+            ["type"] = "waiting_room_deny"
+        }));
+        await denyOk;
+    }
 }

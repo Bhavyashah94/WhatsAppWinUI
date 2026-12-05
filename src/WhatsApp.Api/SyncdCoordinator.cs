@@ -35,12 +35,14 @@ public sealed class SyncdCoordinator : IAsyncDisposable
     private readonly Func<WhatsAppEvent, ValueTask> _emitEventAsync;
     private readonly string _mediaHost;
     private readonly SyncdCoexOptions _coexOptions;
+    private readonly Func<IReadOnlyList<byte[]>, CancellationToken, Task>? _onMissingSyncKeys;
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _collectionLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AppStateCollectionState> _collectionStates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ExpandedAppStateKeys> _expandedKeyCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte[]> _pendingKeysAwaitingAck = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _requestedMissingKeys = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, List<(string Collection, SyncdPatch Patch)>> _orphanPatches = new(StringComparer.Ordinal);
 
     private long _fallbackIqSeq;
@@ -52,7 +54,8 @@ public sealed class SyncdCoordinator : IAsyncDisposable
         IqClient iqClient,
         Func<WhatsAppEvent, ValueTask>? emitEventAsync = null,
         string? mediaHost = null,
-        SyncdCoexOptions? coexOptions = null)
+        SyncdCoexOptions? coexOptions = null,
+        Func<IReadOnlyList<byte[]>, CancellationToken, Task>? onMissingSyncKeys = null)
         : this(
             backend,
             httpClient,
@@ -60,7 +63,8 @@ public sealed class SyncdCoordinator : IAsyncDisposable
             () => iqClient.NextRequestId(),
             emitEventAsync,
             mediaHost,
-            coexOptions)
+            coexOptions,
+            onMissingSyncKeys)
     {
     }
 
@@ -71,7 +75,8 @@ public sealed class SyncdCoordinator : IAsyncDisposable
         Func<string>? nextIqId = null,
         Func<WhatsAppEvent, ValueTask>? emitEventAsync = null,
         string? mediaHost = null,
-        SyncdCoexOptions? coexOptions = null)
+        SyncdCoexOptions? coexOptions = null,
+        Func<IReadOnlyList<byte[]>, CancellationToken, Task>? onMissingSyncKeys = null)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
@@ -80,6 +85,7 @@ public sealed class SyncdCoordinator : IAsyncDisposable
         _emitEventAsync = emitEventAsync ?? (_ => ValueTask.CompletedTask);
         _mediaHost = string.IsNullOrWhiteSpace(mediaHost) ? DefaultMediaHost : mediaHost.Trim();
         _coexOptions = coexOptions ?? new SyncdCoexOptions();
+        _onMissingSyncKeys = onMissingSyncKeys;
     }
 
     public int PendingOrphanCount => _orphanPatches.Values.Sum(static l => { lock (l) { return l.Count; } });
@@ -126,9 +132,18 @@ public sealed class SyncdCoordinator : IAsyncDisposable
 
             foreach (IGrouping<string, SyncdPatch> grp in batch.GroupBy(static x => x.Collection, static x => x.Patch, StringComparer.Ordinal))
             {
-                var list = new AppStateCollectionPatchList(grp.Key, false, grp.ToArray(), null, null);
-                var (decoded, _) = await ApplyCollectionPatchListAsync(list, validateMacs: true, ct).ConfigureAwait(false);
-                applied += decoded.Count;
+                SemaphoreSlim gate = GetCollectionLock(grp.Key);
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    var list = new AppStateCollectionPatchList(grp.Key, false, grp.ToArray(), null, null);
+                    var (decoded, _) = await ApplyCollectionPatchListAsync(list, validateMacs: true, ct).ConfigureAwait(false);
+                    applied += decoded.Count;
+                }
+                finally
+                {
+                    gate.Release();
+                }
             }
         }
         return applied;
@@ -145,10 +160,92 @@ public sealed class SyncdCoordinator : IAsyncDisposable
         return result.TryGetValue(collection, out var list) ? list : Array.Empty<DecodedAppStateMutation>();
     }
 
-    public async Task<IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>>> SyncCollectionsAsync(
+    internal async Task<IReadOnlyList<DecodedAppStateMutation>> SyncCollectionAsync(
+        string collection,
+        bool validateMacs,
+        bool allowSnapshotMacMismatch,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(collection);
+        IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>> result =
+            await SyncCollectionsInternalAsync([collection], validateMacs, allowSnapshotMacMismatch, ct).ConfigureAwait(false);
+        return result.TryGetValue(collection, out var list) ? list : Array.Empty<DecodedAppStateMutation>();
+    }
+
+    public Task<IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>>> SyncCollectionsAsync(
+        IReadOnlyList<string> collections,
+        bool validateMacs = true,
+        CancellationToken ct = default) =>
+        SyncCollectionsInternalAsync(collections, validateMacs, allowSnapshotMacMismatch: false, ct);
+
+    /// <summary>
+    /// Syncs <paramref name="collections"/> as a single batch when healthy, falling back to
+    /// per-collection sync and <c>allowSnapshotMacMismatch: true</c> (while still enforcing
+    /// per-record AES/ContentMAC/IndexMAC validation) so one failing collection never blocks siblings.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>>> SyncCollectionsResilientAsync(
         IReadOnlyList<string> collections,
         bool validateMacs = true,
         CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentNullException.ThrowIfNull(collections);
+        if (collections.Count == 0)
+        {
+            return new Dictionary<string, IReadOnlyList<DecodedAppStateMutation>>(StringComparer.Ordinal);
+        }
+
+        try
+        {
+            return await SyncCollectionsAsync(collections, validateMacs, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (collections.Count <= 1 && ex is not AppStateException { Kind: AppStateErrorKind.SnapshotMacMismatch })
+            {
+                return new Dictionary<string, IReadOnlyList<DecodedAppStateMutation>>(StringComparer.Ordinal);
+            }
+        }
+
+        var results = new Dictionary<string, IReadOnlyList<DecodedAppStateMutation>>(StringComparer.Ordinal);
+        foreach (string col in collections.Distinct(StringComparer.Ordinal))
+        {
+            if (ct.IsCancellationRequested)
+            {
+                break;
+            }
+
+            try
+            {
+                results[col] = await SyncCollectionAsync(col, validateMacs, ct).ConfigureAwait(false);
+            }
+            catch (AppStateException ex) when (ex.Kind == AppStateErrorKind.SnapshotMacMismatch)
+            {
+                try
+                {
+                    results[col] = await SyncCollectionAsync(
+                        col,
+                        validateMacs,
+                        allowSnapshotMacMismatch: true,
+                        ct).ConfigureAwait(false);
+                }
+                catch (Exception inner) when (inner is not OperationCanceledException)
+                {
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+            }
+        }
+
+        return results;
+    }
+
+    private async Task<IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>>> SyncCollectionsInternalAsync(
+        IReadOnlyList<string> collections,
+        bool validateMacs,
+        bool allowSnapshotMacMismatch,
+        CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(collections);
@@ -169,7 +266,7 @@ public sealed class SyncdCoordinator : IAsyncDisposable
 
         try
         {
-            return await SyncCollectionsUnlockedAsync(ordered, validateMacs, ct).ConfigureAwait(false);
+            return await SyncCollectionsUnlockedAsync(ordered, validateMacs, allowSnapshotMacMismatch, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -286,12 +383,20 @@ public sealed class SyncdCoordinator : IAsyncDisposable
         }
     }
 
+    private Task<IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>>> SyncCollectionsUnlockedAsync(
+        IReadOnlyList<string> collections,
+        bool validateMacs,
+        CancellationToken ct) =>
+        SyncCollectionsUnlockedAsync(collections, validateMacs, allowSnapshotMacMismatch: false, ct);
+
     private async Task<IReadOnlyDictionary<string, IReadOnlyList<DecodedAppStateMutation>>> SyncCollectionsUnlockedAsync(
         IReadOnlyList<string> collections,
         bool validateMacs,
+        bool allowSnapshotMacMismatch,
         CancellationToken ct)
     {
         var allMutations = new Dictionary<string, List<DecodedAppStateMutation>>(StringComparer.Ordinal);
+        var snapshotResetAttempted = new HashSet<string>(StringComparer.Ordinal);
         var pending = new List<string>(collections.Count);
         foreach (string col in collections)
         {
@@ -328,15 +433,27 @@ public sealed class SyncdCoordinator : IAsyncDisposable
                     allMutations[colList.CollectionName] = bucket;
                 }
 
-                if (colList.Error is { Kind: CollectionSyncErrorKind.Fatal } fatal)
+                if (colList.Error is { Kind: CollectionSyncErrorKind.Fatal or CollectionSyncErrorKind.ResourceLimit or CollectionSyncErrorKind.Retry } colErr)
                 {
                     throw new AppStateException(
                         AppStateErrorKind.DecodeFailed,
-                        $"Server fatal error syncing AppState '{colList.CollectionName}' ({fatal.Code}): {fatal.Text}");
+                        $"Server {colErr.Kind} error syncing AppState '{colList.CollectionName}' ({colErr.Code}): {colErr.Text}");
                 }
 
-                var (decoded, diverged) = await ApplyCollectionPatchListAsync(colList, validateMacs, ct).ConfigureAwait(false);
+                var (decoded, diverged) = await ApplyCollectionPatchListAsync(colList, validateMacs, allowSnapshotMacMismatch, ct).ConfigureAwait(false);
                 bucket.AddRange(decoded);
+
+                if (diverged && !allowSnapshotMacMismatch)
+                {
+                    bool alreadyReset = !snapshotResetAttempted.Add(colList.CollectionName)
+                        || colList.SnapshotReference is not null;
+                    if (alreadyReset)
+                    {
+                        throw new AppStateException(
+                            AppStateErrorKind.SnapshotMacMismatch,
+                            $"Snapshot MAC diverged after snapshot reset for '{colList.CollectionName}'.");
+                    }
+                }
 
                 bool needsRetry = diverged || colList.HasMorePatches || colList.Error is not null;
                 if (!needsRetry)
@@ -362,8 +479,9 @@ public sealed class SyncdCoordinator : IAsyncDisposable
 
         if (pending.Count > 0)
         {
+            bool anyMacMismatch = pending.Any(c => _collectionStates.TryGetValue(c, out AppStateCollectionState? st) && st.MacMismatchFatal);
             throw new AppStateException(
-                AppStateErrorKind.DecodeFailed,
+                anyMacMismatch ? AppStateErrorKind.SnapshotMacMismatch : AppStateErrorKind.DecodeFailed,
                 $"AppState sync did not converge within {MaxSyncPages} pages for: {string.Join(", ", pending)}");
         }
 
@@ -373,9 +491,16 @@ public sealed class SyncdCoordinator : IAsyncDisposable
             StringComparer.Ordinal);
     }
 
+    private Task<(List<DecodedAppStateMutation> Mutations, bool SnapshotMacDiverged)> ApplyCollectionPatchListAsync(
+        AppStateCollectionPatchList patchList,
+        bool validateMacs,
+        CancellationToken ct) =>
+        ApplyCollectionPatchListAsync(patchList, validateMacs, allowSnapshotMacMismatch: false, ct);
+
     private async Task<(List<DecodedAppStateMutation> Mutations, bool SnapshotMacDiverged)> ApplyCollectionPatchListAsync(
         AppStateCollectionPatchList patchList,
         bool validateMacs,
+        bool allowSnapshotMacMismatch,
         CancellationToken ct)
     {
         string collection = patchList.CollectionName;
@@ -401,7 +526,8 @@ public sealed class SyncdCoordinator : IAsyncDisposable
                 state,
                 id => ResolveCachedKey(keyLookup, id),
                 collection,
-                validateMacs);
+                validateMacs,
+                allowSnapshotMacMismatch);
 
             var addedTuples = snapResult.AddedMacs.Select(static m => (m.IndexMac, m.ValueMac)).ToArray();
             await _backend.AppSync.CommitSnapshotAsync(
@@ -419,7 +545,7 @@ public sealed class SyncdCoordinator : IAsyncDisposable
             await _emitEventAsync(new AppStateUpdatedEvent(collection, state.Version, snapResult.Mutations.Count)).ConfigureAwait(false);
         }
 
-        foreach (SyncdPatch rawPatch in patchList.Patches)
+        foreach (SyncdPatch rawPatch in OrderAndValidatePatches(collection, patchList.Patches))
         {
             SyncdPatch patch = await HydratePatchAsync(rawPatch, ct).ConfigureAwait(false);
             ProcessedPatchResult patchResult;
@@ -442,12 +568,19 @@ public sealed class SyncdCoordinator : IAsyncDisposable
                 List<(string Collection, SyncdPatch Patch)> bucket = _orphanPatches.GetOrAdd(keyHex, static _ => []);
                 lock (bucket)
                 {
-                    bucket.Add((collection, patch));
+                    ulong patchVer = patch.Version?.HasVersion == true ? patch.Version.Version : 0UL;
+                    bool alreadyQueued = bucket.Any(existing =>
+                        string.Equals(existing.Collection, collection, StringComparison.Ordinal)
+                        && (existing.Patch.Version?.HasVersion == true ? existing.Patch.Version.Version : 0UL) == patchVer);
+                    if (!alreadyQueued)
+                    {
+                        bucket.Add((collection, patch));
+                    }
                 }
                 continue;
             }
 
-            if (patchResult.SnapshotMacDiverged)
+            if (patchResult.SnapshotMacDiverged && !allowSnapshotMacMismatch)
             {
                 state = patchResult.State;
                 state.MacMismatchFatal = true;
@@ -466,6 +599,7 @@ public sealed class SyncdCoordinator : IAsyncDisposable
 
             state = patchResult.State;
             state.Bootstrapped = true;
+            state.MacMismatchFatal = false;
             _collectionStates[collection] = state;
 
             decodedAll.AddRange(patchResult.Mutations);
@@ -487,7 +621,8 @@ public sealed class SyncdCoordinator : IAsyncDisposable
         byte[] keyId = await _backend.AppSync.GetLatestSyncKeyIdAsync(ct).ConfigureAwait(false)
             ?? throw new AppStateException(AppStateErrorKind.KeyNotFound, "No AppState sync key available for outbound patch.");
 
-        ExpandedAppStateKeys keys = await GetOrLoadKeysAsync(keyId, ct).ConfigureAwait(false);
+        var keyMap = await PrefetchKeysAsync([keyId], ct).ConfigureAwait(false);
+        ExpandedAppStateKeys keys = ResolveCachedKey(keyMap, keyId);
         AppStateCollectionState state = await GetOrLoadCollectionStateAsync(collection, ct).ConfigureAwait(false);
         ulong baseVersion = state.Version;
 
@@ -691,7 +826,14 @@ public sealed class SyncdCoordinator : IAsyncDisposable
 
             if (av.PinAction is { HasPinned: true } pin && mutation.Index.Count >= 2)
             {
-                await _backend.History.UpdateChatStateAsync(mutation.Index[1], pinned: pin.Pinned, ct: ct).ConfigureAwait(false);
+                await _backend.History.UpdateChatStateAsync(
+                    mutation.Index[1],
+                    pinned: pin.Pinned,
+                    archived: null,
+                    muteEndTimestamp: null,
+                    clearMute: false,
+                    pinTimestamp: pin.Pinned && ts > 0 ? ts : null,
+                    ct: ct).ConfigureAwait(false);
                 await _emitEventAsync(new PinUpdatedEvent(mutation.Index[1], pin.Pinned, ts)).ConfigureAwait(false);
             }
 
@@ -714,7 +856,10 @@ public sealed class SyncdCoordinator : IAsyncDisposable
 
             if (av.MarkChatAsReadAction is { HasRead: true } mcr && mutation.Index.Count >= 2)
             {
-                await _backend.History.UpdateChatReadStateAsync(mutation.Index[1], mcr.Read, ct).ConfigureAwait(false);
+                long? readTs = mcr.MessageRange is { HasLastMessageTimestamp: true, LastMessageTimestamp: > 0 }
+                    ? mcr.MessageRange.LastMessageTimestamp
+                    : (ts > 0 ? ts / 1000L : null);
+                await _backend.History.UpdateChatReadStateAsync(mutation.Index[1], mcr.Read, readTs, ct).ConfigureAwait(false);
                 await _emitEventAsync(new MarkChatAsReadUpdatedEvent(mutation.Index[1], mcr.Read, ts)).ConfigureAwait(false);
             }
 
@@ -742,17 +887,17 @@ public sealed class SyncdCoordinator : IAsyncDisposable
                     ts)).ConfigureAwait(false);
             }
 
-            if (av.ClearChatAction is not null && mutation.Index.Count >= 4 && mutation.Index[0] == "clearChat")
+            if (av.ClearChatAction is not null && mutation.Index.Count >= 2 && mutation.Index[0] == "clearChat")
             {
-                bool delStarred = string.Equals(mutation.Index[2], "1", StringComparison.Ordinal);
-                bool delMedia = string.Equals(mutation.Index[3], "1", StringComparison.Ordinal);
+                bool delStarred = mutation.Index.Count >= 3 && string.Equals(mutation.Index[2], "1", StringComparison.Ordinal);
+                bool delMedia = mutation.Index.Count >= 4 && string.Equals(mutation.Index[3], "1", StringComparison.Ordinal);
                 await _backend.History.ClearChatMessagesAsync(mutation.Index[1], preserveStarred: !delStarred, ct).ConfigureAwait(false);
                 await _emitEventAsync(new ClearChatUpdatedEvent(mutation.Index[1], delStarred, delMedia, ts)).ConfigureAwait(false);
             }
 
-            if (av.DeleteChatAction is not null && mutation.Index.Count >= 3 && mutation.Index[0] == "deleteChat")
+            if (av.DeleteChatAction is not null && mutation.Index.Count >= 2 && mutation.Index[0] == "deleteChat")
             {
-                bool delMedia = string.Equals(mutation.Index[2], "1", StringComparison.Ordinal);
+                bool delMedia = mutation.Index.Count >= 3 && string.Equals(mutation.Index[2], "1", StringComparison.Ordinal);
                 await _backend.History.DeleteChatAsync(mutation.Index[1], ct).ConfigureAwait(false);
                 await _emitEventAsync(new DeleteChatUpdatedEvent(mutation.Index[1], delMedia, ts)).ConfigureAwait(false);
             }
@@ -779,7 +924,8 @@ public sealed class SyncdCoordinator : IAsyncDisposable
                     Name: displayName,
                     Pushname: username,
                     PhoneNumber: contactJid,
-                    IsAddressBookContact: !string.IsNullOrWhiteSpace(displayName)), ct).ConfigureAwait(false);
+                    IsAddressBookContact: !string.IsNullOrWhiteSpace(displayName),
+                    FirstName: firstName), ct).ConfigureAwait(false);
                 await _emitEventAsync(new ContactUpdatedEvent(
                     mutation.Index[1],
                     IsLid: false,
@@ -801,7 +947,8 @@ public sealed class SyncdCoordinator : IAsyncDisposable
                     Name: displayName,
                     Pushname: username,
                     PhoneNumber: null,
-                    IsAddressBookContact: !string.IsNullOrWhiteSpace(displayName)), ct).ConfigureAwait(false);
+                    IsAddressBookContact: !string.IsNullOrWhiteSpace(displayName),
+                    FirstName: firstName), ct).ConfigureAwait(false);
                 await _emitEventAsync(new ContactUpdatedEvent(
                     mutation.Index[1],
                     IsLid: true,
@@ -837,7 +984,9 @@ public sealed class SyncdCoordinator : IAsyncDisposable
                     lea.HasColor ? lea.Color : 0,
                     lea.HasPredefinedId ? lea.PredefinedId : null,
                     lea.HasOrderIndex ? lea.OrderIndex : null,
-                    lea.HasDeleted && lea.Deleted), ct).ConfigureAwait(false);
+                    lea.HasDeleted && lea.Deleted,
+                    lea.HasIsActive ? lea.IsActive : true,
+                    lea.HasType ? (int)lea.Type : null), ct).ConfigureAwait(false);
                 await _emitEventAsync(new LabelEditUpdatedEvent(
                     editLabelId,
                     lea.HasName ? lea.Name : null,
@@ -903,6 +1052,28 @@ public sealed class SyncdCoordinator : IAsyncDisposable
             {
                 DeviceCredentials? ownCreds = await GetCredsAsync().ConfigureAwait(false);
                 bool fromMe = IsOwnCreatorJid(ownCreds, callCreatorStr);
+                if (!clr.IsCallLink && string.IsNullOrEmpty(clr.GroupJid) && clr.StartTime > 0)
+                {
+                    string? peerJid = !fromMe
+                        ? callCreatorStr
+                        : clr.Participants
+                            .Select(static p => p.UserJid)
+                            .FirstOrDefault(j => !string.IsNullOrEmpty(j) && !IsOwnCreatorJid(ownCreds, j));
+                    if (!string.IsNullOrEmpty(peerJid))
+                    {
+                        await _backend.History.SaveMessageAsync(
+                            new MessageRecord(
+                                Id: $"call-{callId}",
+                                RemoteJid: peerJid,
+                                SenderJid: callCreatorStr,
+                                FromMe: fromMe,
+                                Timestamp: (ulong)clr.StartTime,
+                                Type: MessageType.Protocol,
+                                Text: clr.IsVideo ? "[Video call]" : "[Voice call]"),
+                            incrementUnread: false,
+                            ct: ct).ConfigureAwait(false);
+                    }
+                }
                 await _emitEventAsync(new CallLogSyncedEvent(
                     callCreatorStr,
                     callId,
@@ -992,65 +1163,109 @@ public sealed class SyncdCoordinator : IAsyncDisposable
         return loaded.Clone();
     }
 
-    private async Task<Dictionary<string, ExpandedAppStateKeys>> PrefetchSnapshotKeysAsync(SyncdSnapshot snapshot, CancellationToken ct)
+    private Task<Dictionary<string, ExpandedAppStateKeys>> PrefetchSnapshotKeysAsync(SyncdSnapshot snapshot, CancellationToken ct)
     {
-        var map = new Dictionary<string, ExpandedAppStateKeys>(StringComparer.Ordinal);
+        var keyIds = new List<byte[]>();
         if (snapshot.KeyId is { HasId: true } && snapshot.KeyId.Id.Length > 0)
         {
-            await CacheKeyAsync(map, snapshot.KeyId.Id.ToByteArray(), ct).ConfigureAwait(false);
+            keyIds.Add(snapshot.KeyId.Id.ToByteArray());
         }
 
         foreach (SyncdRecord rec in snapshot.Records)
         {
             if (rec.KeyId is { HasId: true } && rec.KeyId.Id.Length > 0)
             {
-                await CacheKeyAsync(map, rec.KeyId.Id.ToByteArray(), ct).ConfigureAwait(false);
+                keyIds.Add(rec.KeyId.Id.ToByteArray());
             }
         }
-        return map;
+        return PrefetchKeysAsync(keyIds, ct);
     }
 
-    private async Task<Dictionary<string, ExpandedAppStateKeys>> PrefetchPatchKeysAsync(SyncdPatch patch, CancellationToken ct)
+    private Task<Dictionary<string, ExpandedAppStateKeys>> PrefetchPatchKeysAsync(SyncdPatch patch, CancellationToken ct)
     {
-        var map = new Dictionary<string, ExpandedAppStateKeys>(StringComparer.Ordinal);
+        var keyIds = new List<byte[]>();
         if (patch.KeyId is { HasId: true } && patch.KeyId.Id.Length > 0)
         {
-            await CacheKeyAsync(map, patch.KeyId.Id.ToByteArray(), ct).ConfigureAwait(false);
+            keyIds.Add(patch.KeyId.Id.ToByteArray());
         }
 
         foreach (SyncdMutation m in patch.Mutations)
         {
             if (m.Record?.KeyId is { HasId: true } && m.Record.KeyId.Id.Length > 0)
             {
-                await CacheKeyAsync(map, m.Record.KeyId.Id.ToByteArray(), ct).ConfigureAwait(false);
+                keyIds.Add(m.Record.KeyId.Id.ToByteArray());
             }
         }
+        return PrefetchKeysAsync(keyIds, ct);
+    }
+
+    private async Task<Dictionary<string, ExpandedAppStateKeys>> PrefetchKeysAsync(
+        IEnumerable<byte[]> keyIds,
+        CancellationToken ct)
+    {
+        var map = new Dictionary<string, ExpandedAppStateKeys>(StringComparer.Ordinal);
+        List<(string Hex, byte[] Bytes)>? missing = null;
+
+        foreach (byte[] keyId in keyIds)
+        {
+            string hex = Convert.ToHexStringLower(keyId);
+            if (map.ContainsKey(hex))
+            {
+                continue;
+            }
+
+            if (_expandedKeyCache.TryGetValue(hex, out ExpandedAppStateKeys? cached))
+            {
+                _requestedMissingKeys.TryRemove(hex, out _);
+                map[hex] = cached;
+                continue;
+            }
+
+            byte[]? raw = await _backend.AppSync.GetSyncKeyAsync(keyId, ct).ConfigureAwait(false);
+            if (raw is null)
+            {
+                missing ??= [];
+                if (missing.All(m => !string.Equals(m.Hex, hex, StringComparison.Ordinal)))
+                {
+                    missing.Add((hex, keyId));
+                }
+                continue;
+            }
+
+            _requestedMissingKeys.TryRemove(hex, out _);
+            ExpandedAppStateKeys expanded = AppStateKeys.Expand(raw);
+            _expandedKeyCache[hex] = expanded;
+            map[hex] = expanded;
+        }
+
+        if (missing is { Count: > 0 })
+        {
+            if (_onMissingSyncKeys is not null)
+            {
+                List<byte[]> toRequest = missing
+                    .Where(m => _requestedMissingKeys.TryAdd(m.Hex, 1))
+                    .Select(static m => m.Bytes)
+                    .ToList();
+                if (toRequest.Count > 0)
+                {
+                    try
+                    {
+                        await _onMissingSyncKeys(toRequest, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        foreach (byte[] failedKey in toRequest)
+                        {
+                            _requestedMissingKeys.TryRemove(Convert.ToHexStringLower(failedKey), out _);
+                        }
+                    }
+                }
+            }
+
+            throw new AppStateException(AppStateErrorKind.KeyNotFound, $"Missing AppState sync key '{missing[0].Hex}'.");
+        }
+
         return map;
-    }
-
-    private async Task CacheKeyAsync(Dictionary<string, ExpandedAppStateKeys> map, byte[] keyId, CancellationToken ct)
-    {
-        string hex = Convert.ToHexStringLower(keyId);
-        if (!map.ContainsKey(hex))
-        {
-            map[hex] = await GetOrLoadKeysAsync(keyId, ct).ConfigureAwait(false);
-        }
-    }
-
-    private async Task<ExpandedAppStateKeys> GetOrLoadKeysAsync(byte[] keyId, CancellationToken ct)
-    {
-        string hex = Convert.ToHexStringLower(keyId);
-        if (_expandedKeyCache.TryGetValue(hex, out ExpandedAppStateKeys? cached))
-        {
-            return cached;
-        }
-
-        byte[] raw = await _backend.AppSync.GetSyncKeyAsync(keyId, ct).ConfigureAwait(false)
-            ?? throw new AppStateException(AppStateErrorKind.KeyNotFound, $"Missing AppState sync key '{hex}'.");
-
-        ExpandedAppStateKeys expanded = AppStateKeys.Expand(raw);
-        _expandedKeyCache[hex] = expanded;
-        return expanded;
     }
 
     private static ExpandedAppStateKeys ResolveCachedKey(Dictionary<string, ExpandedAppStateKeys> map, byte[] keyId)
@@ -1088,6 +1303,29 @@ public sealed class SyncdCoordinator : IAsyncDisposable
             }
         }
         return result;
+    }
+
+    private static IReadOnlyList<SyncdPatch> OrderAndValidatePatches(string collection, IReadOnlyList<SyncdPatch> patches)
+    {
+        if (patches.Count <= 1)
+        {
+            return patches;
+        }
+
+        var seenVersions = new HashSet<ulong>();
+        foreach (SyncdPatch p in patches)
+        {
+            if (p.Version?.HasVersion == true && !seenVersions.Add(p.Version.Version))
+            {
+                throw new AppStateException(
+                    AppStateErrorKind.PatchVersionMismatch,
+                    $"Duplicate patch version {p.Version.Version} in '{collection}'.");
+            }
+        }
+
+        return patches
+            .OrderBy(static p => p.Version?.HasVersion == true ? p.Version.Version : 0UL)
+            .ToArray();
     }
 
     private SemaphoreSlim GetCollectionLock(string collection) =>

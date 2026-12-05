@@ -1,3 +1,4 @@
+using System.Globalization;
 using Google.Protobuf;
 using Whatsapp;
 using WhatsApp.Protocol.Binary;
@@ -8,7 +9,8 @@ public enum CollectionSyncErrorKind
 {
     Conflict = 0,
     Fatal = 1,
-    Retry = 2
+    Retry = 2,
+    ResourceLimit = 3
 }
 
 public sealed record CollectionSyncError(
@@ -22,7 +24,8 @@ public sealed record AppStateCollectionPatchList(
     bool HasMorePatches,
     IReadOnlyList<SyncdPatch> Patches,
     ExternalBlobReference? SnapshotReference,
-    CollectionSyncError? Error);
+    CollectionSyncError? Error,
+    ulong? Version = null);
 
 /// <summary>
 /// Parses <c>&lt;iq type="result"&gt;&lt;sync&gt;&lt;collection ...&gt;</c> responses into typed
@@ -54,7 +57,21 @@ public static class AppStatePatchParser
 
         string name = collectionNode.GetAttr("name")
             ?? throw new InvalidDataException("<collection> missing 'name' attribute.");
-        bool hasMore = string.Equals(collectionNode.GetAttr("has_more_patches"), "true", StringComparison.OrdinalIgnoreCase);
+        if (!IsKnownCollectionName(name))
+        {
+            throw new InvalidDataException($"Invalid AppState collection name '{name}'.");
+        }
+
+        string? hasMoreAttr = collectionNode.GetAttr("has_more_patches");
+        bool hasMore = hasMoreAttr is not null
+            && !string.Equals(hasMoreAttr, "false", StringComparison.OrdinalIgnoreCase);
+
+        ulong? version = null;
+        if (collectionNode.GetAttr("version") is { } versionAttr
+            && ulong.TryParse(versionAttr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong parsedVersion))
+        {
+            version = parsedVersion;
+        }
 
         CollectionSyncError? error = null;
         if (string.Equals(collectionNode.GetAttr("type"), "error", StringComparison.Ordinal))
@@ -63,23 +80,20 @@ public static class AppStatePatchParser
         }
 
         ExternalBlobReference? snapshotRef = null;
-        bool unreadableSnapshot = false;
         if (collectionNode.GetChild("snapshot") is { } snapNode)
         {
-            if (snapNode.Content is NodeContent.BytesContent snapBytes && snapBytes.Bytes.Length > 0)
+            if (snapNode.Content is not NodeContent.BytesContent snapBytes || snapBytes.Bytes.Length == 0)
             {
-                try
-                {
-                    snapshotRef = ExternalBlobReference.Parser.ParseFrom(snapBytes.Bytes);
-                }
-                catch (InvalidProtocolBufferException)
-                {
-                    unreadableSnapshot = true;
-                }
+                throw new InvalidDataException($"<snapshot> for '{name}' missing binary payload.");
             }
-            else
+
+            try
             {
-                unreadableSnapshot = true;
+                snapshotRef = ExternalBlobReference.Parser.ParseFrom(snapBytes.Bytes);
+            }
+            catch (InvalidProtocolBufferException ex)
+            {
+                throw new InvalidDataException($"Failed to unmarshal ExternalBlobReference for '{name}'.", ex);
             }
         }
 
@@ -88,35 +102,40 @@ public static class AppStatePatchParser
         {
             foreach (Node patchNode in patchesNode.GetChildren("patch"))
             {
-                if (patchNode.Content is NodeContent.BytesContent patchBytes)
+                if (patchNode.Content is not NodeContent.BytesContent patchBytes)
                 {
-                    try
-                    {
-                        patches.Add(SyncdPatch.Parser.ParseFrom(patchBytes.Bytes));
-                    }
-                    catch (InvalidProtocolBufferException ex)
-                    {
-                        throw new InvalidDataException($"Failed to unmarshal SyncdPatch for '{name}'.", ex);
-                    }
+                    throw new InvalidDataException($"<patch> for '{name}' missing binary payload.");
+                }
+
+                try
+                {
+                    patches.Add(SyncdPatch.Parser.ParseFrom(patchBytes.Bytes));
+                }
+                catch (InvalidProtocolBufferException ex)
+                {
+                    throw new InvalidDataException($"Failed to unmarshal SyncdPatch for '{name}'.", ex);
                 }
             }
         }
 
-        error ??= unreadableSnapshot
-            ? new CollectionSyncError(CollectionSyncErrorKind.Retry, 0, "unreadable snapshot reference", hasMore)
-            : null;
-
-        return new AppStateCollectionPatchList(name, hasMore, patches, snapshotRef, error);
+        return new AppStateCollectionPatchList(name, hasMore, patches, snapshotRef, error, version);
     }
+
+    private static bool IsKnownCollectionName(string name) => name is
+        AppStateCollections.Regular or
+        AppStateCollections.RegularLow or
+        AppStateCollections.RegularHigh or
+        AppStateCollections.CriticalUnblockLow or
+        AppStateCollections.CriticalBlock;
 
     private static CollectionSyncError ParseCollectionError(Node collectionNode, bool hasMore)
     {
         int code = 0;
-        string text = string.Empty;
+        string text;
 
         if (collectionNode.GetChild("error") is { } errNode)
         {
-            _ = int.TryParse(errNode.GetAttr("code"), out code);
+            _ = int.TryParse(errNode.GetAttr("code"), NumberStyles.Integer, CultureInfo.InvariantCulture, out code);
             text = errNode.GetAttr("text") ?? string.Empty;
         }
         else
@@ -128,6 +147,7 @@ public static class AppStatePatchParser
         {
             409 => CollectionSyncErrorKind.Conflict,
             400 or 404 => CollectionSyncErrorKind.Fatal,
+            419 => CollectionSyncErrorKind.ResourceLimit,
             _ => CollectionSyncErrorKind.Retry
         };
 

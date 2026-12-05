@@ -45,7 +45,8 @@ public sealed class ContactClient
             SaveOnPrimaryAddressbook = saveOnPrimaryAddressbook
         };
         if (!string.IsNullOrEmpty(firstName)) act.FirstName = firstName;
-        if (!string.IsNullOrEmpty(username)) act.Username = username;
+        string? normalizedUsername = NormalizeUsername(username);
+        if (normalizedUsername is not null) act.Username = normalizedUsername;
 
         if (_lidPnCache.TryGetLid(pnJid.ToString(), out string? lidStr) && !string.IsNullOrEmpty(lidStr))
         {
@@ -84,7 +85,8 @@ public sealed class ContactClient
             FullName = fullName ?? string.Empty
         };
         if (!string.IsNullOrEmpty(firstName)) act.FirstName = firstName;
-        if (!string.IsNullOrEmpty(username)) act.Username = username;
+        string? normalizedUsername = NormalizeUsername(username);
+        if (normalizedUsername is not null) act.Username = normalizedUsername;
 
         var value = new SyncActionValue
         {
@@ -115,5 +117,32 @@ public sealed class ContactClient
             new SyncActionValue { Timestamp = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds() },
             actionVersion: AppStateSchemas.Contact.Version,
             ct: ct);
+    }
+
+    public Task DeleteLidContactAsync(Jid lidJid, CancellationToken ct = default)
+    {
+        if (!lidJid.IsLid() || lidJid.Device != 0)
+        {
+            throw new ArgumentException($"LID contact deletion requires a bare @lid JID, got '{lidJid}'.", nameof(lidJid));
+        }
+
+        return _syncd.SendMutationAsync(
+            AppStateSchemas.LidContact.Collection,
+            SyncdMutation.Types.SyncdOperation.Remove,
+            AppStateSchemas.LidContact.BuildIndex(lidJid.ToString()),
+            new SyncActionValue { Timestamp = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds() },
+            actionVersion: AppStateSchemas.LidContact.Version,
+            ct: ct);
+    }
+
+    private static string? NormalizeUsername(string? username)
+    {
+        if (string.IsNullOrEmpty(username))
+        {
+            return null;
+        }
+
+        string trimmed = username.StartsWith('@') ? username[1..] : username;
+        return trimmed.Length == 0 ? null : trimmed;
     }
 }

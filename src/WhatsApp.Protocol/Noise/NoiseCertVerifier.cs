@@ -48,52 +48,37 @@ public static class NoiseCertVerifier
         var intermediate = chain.Intermediate ?? throw new InvalidDataException("Missing intermediate Noise certificate.");
         var leaf = chain.Leaf ?? throw new InvalidDataException("Missing leaf Noise certificate.");
 
-        if (!intermediate.HasDetails || !intermediate.HasSignature)
-        {
-            throw new InvalidDataException("Intermediate certificate is missing details or signature.");
-        }
+        var (intermediateDetails, intermediateDetailsBytes, intermediateKey, intermediateSignature) =
+            ParseCertificate(intermediate, "Intermediate");
 
-        byte[] intermediateDetailsBytes = intermediate.Details.ToByteArray();
-        var intermediateDetails = CertChain.Types.NoiseCertificate.Types.Details.Parser.ParseFrom(intermediateDetailsBytes);
         if (intermediateDetails.IssuerSerial != RootIssuerSerial)
         {
             throw new InvalidDataException(
                 $"Unexpected intermediate certificate issuer serial {intermediateDetails.IssuerSerial}, expected {RootIssuerSerial}.");
         }
 
-        byte[] intermediateKey = intermediateDetails.Key?.ToByteArray() ?? [];
-        if (intermediateKey.Length != 32)
-        {
-            throw new InvalidDataException($"Intermediate certificate key length {intermediateKey.Length} != 32.");
-        }
-
-        if (!XEdDSA.Verify(rootPublicKey.ToArray(), intermediateDetailsBytes, intermediate.Signature.ToByteArray()))
+        if (!XEdDSA.Verify(rootPublicKey.ToArray(), intermediateDetailsBytes, intermediateSignature))
         {
             throw new InvalidDataException("Intermediate Noise certificate failed XEdDSA verification against root key.");
         }
 
-        if (!leaf.HasDetails || !leaf.HasSignature)
-        {
-            throw new InvalidDataException("Leaf certificate is missing details or signature.");
-        }
+        var (leafDetails, leafDetailsBytes, leafKey, leafSignature) =
+            ParseCertificate(leaf, "Leaf");
 
-        byte[] leafDetailsBytes = leaf.Details.ToByteArray();
-        var leafDetails = CertChain.Types.NoiseCertificate.Types.Details.Parser.ParseFrom(leafDetailsBytes);
         if (leafDetails.IssuerSerial != intermediateDetails.Serial)
         {
             throw new InvalidDataException(
                 $"Leaf issuer serial {leafDetails.IssuerSerial} does not match intermediate serial {intermediateDetails.Serial}.");
         }
 
-        byte[] leafKey = leafDetails.Key?.ToByteArray() ?? [];
-        if (leafKey.Length != 32 || !leafKey.AsSpan().SequenceEqual(serverStaticPublicKey))
-        {
-            throw new InvalidDataException("Leaf certificate key does not match decrypted server static key.");
-        }
-
-        if (!XEdDSA.Verify(intermediateKey, leafDetailsBytes, leaf.Signature.ToByteArray()))
+        if (!XEdDSA.Verify(intermediateKey, leafDetailsBytes, leafSignature))
         {
             throw new InvalidDataException("Leaf Noise certificate failed XEdDSA verification against intermediate key.");
+        }
+
+        if (!leafKey.AsSpan().SequenceEqual(serverStaticPublicKey))
+        {
+            throw new InvalidDataException("Leaf certificate key does not match decrypted server static key.");
         }
 
         return new VerifiedServerCertChain(
@@ -103,5 +88,45 @@ public static class NoiseCertVerifier
             leafKey,
             leafDetails.NotBefore,
             leafDetails.NotAfter);
+    }
+
+    private static (CertChain.Types.NoiseCertificate.Types.Details Details, byte[] DetailsBytes, byte[] Key, byte[] Signature) ParseCertificate(
+        CertChain.Types.NoiseCertificate certificate,
+        string role)
+    {
+        if (!certificate.HasDetails || !certificate.HasSignature)
+        {
+            throw new InvalidDataException($"{role} certificate is missing details or signature.");
+        }
+
+        byte[] signature = certificate.Signature.ToByteArray();
+        if (signature.Length != 64)
+        {
+            throw new InvalidDataException($"{role} certificate signature length {signature.Length} != 64.");
+        }
+
+        byte[] detailsBytes = certificate.Details.ToByteArray();
+        var details = CertChain.Types.NoiseCertificate.Types.Details.Parser.ParseFrom(detailsBytes);
+
+        if (!details.HasIssuerSerial)
+        {
+            throw new InvalidDataException($"{role} certificate is missing issuer_serial.");
+        }
+        if (!details.HasSerial)
+        {
+            throw new InvalidDataException($"{role} certificate is missing serial.");
+        }
+        if (!details.HasKey)
+        {
+            throw new InvalidDataException($"{role} certificate is missing key.");
+        }
+
+        byte[] key = details.Key.ToByteArray();
+        if (key.Length != 32)
+        {
+            throw new InvalidDataException($"{role} certificate key length {key.Length} != 32.");
+        }
+
+        return (details, detailsBytes, key, signature);
     }
 }

@@ -49,22 +49,41 @@ public static class RichMessageBuilders
         byte[]? jpegThumbnail = null,
         ContextInfo? contextInfo = null,
         IReadOnlyList<string>? mentionedJids = null,
-        bool mentionAll = false)
+        bool mentionAll = false,
+        Message.Types.ExtendedTextMessage.Types.PreviewType? previewType = null,
+        string? thumbnailDirectPath = null,
+        byte[]? thumbnailSha256 = null,
+        byte[]? thumbnailEncSha256 = null,
+        byte[]? mediaKey = null,
+        long? mediaKeyTimestamp = null,
+        uint? thumbnailWidth = null,
+        uint? thumbnailHeight = null,
+        bool? doNotPlayInline = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(text);
         ArgumentException.ThrowIfNullOrWhiteSpace(matchedText);
+
+        Message.Types.ExtendedTextMessage.Types.PreviewType resolvedPreviewType = previewType ?? (jpegThumbnail is { Length: > 0 }
+            ? Message.Types.ExtendedTextMessage.Types.PreviewType.Image
+            : Message.Types.ExtendedTextMessage.Types.PreviewType.None);
 
         var ext = new Message.Types.ExtendedTextMessage
         {
             Text = text,
             MatchedText = string.IsNullOrWhiteSpace(canonicalUrl) ? matchedText : canonicalUrl,
-            PreviewType = jpegThumbnail is { Length: > 0 }
-                ? Message.Types.ExtendedTextMessage.Types.PreviewType.Image
-                : Message.Types.ExtendedTextMessage.Types.PreviewType.None
+            PreviewType = resolvedPreviewType
         };
         if (!string.IsNullOrWhiteSpace(title)) ext.Title = title;
         if (!string.IsNullOrWhiteSpace(description)) ext.Description = description;
         if (jpegThumbnail is { Length: > 0 }) ext.JpegThumbnail = ByteString.CopyFrom(jpegThumbnail);
+        if (!string.IsNullOrWhiteSpace(thumbnailDirectPath)) ext.ThumbnailDirectPath = thumbnailDirectPath;
+        if (thumbnailSha256 is { Length: > 0 }) ext.ThumbnailSha256 = ByteString.CopyFrom(thumbnailSha256);
+        if (thumbnailEncSha256 is { Length: > 0 }) ext.ThumbnailEncSha256 = ByteString.CopyFrom(thumbnailEncSha256);
+        if (mediaKey is { Length: > 0 }) ext.MediaKey = ByteString.CopyFrom(mediaKey);
+        if (mediaKeyTimestamp is long mkt && mkt > 0) ext.MediaKeyTimestamp = mkt;
+        if (thumbnailWidth is uint tw && tw > 0) ext.ThumbnailWidth = tw;
+        if (thumbnailHeight is uint th && th > 0) ext.ThumbnailHeight = th;
+        if (doNotPlayInline is bool dnpi) ext.DoNotPlayInline = dnpi;
 
         ContextInfo? ctx = contextInfo?.Clone();
         if (mentionedJids is { Count: > 0 } || mentionAll)
@@ -327,7 +346,7 @@ public static class RichMessageBuilders
             Name = question,
             SelectableOptionsCount = selectableOptionsCount,
             PollContentType = Message.Types.PollContentType.Text,
-            PollType = quizCorrectOption is not null ? Message.Types.PollType.Quiz : Message.Types.PollType.Poll,
+            PollType = !string.IsNullOrEmpty(quizCorrectOption) ? Message.Types.PollType.Quiz : Message.Types.PollType.Poll,
             AllowAddOption = allowAddOption
         };
 
@@ -514,6 +533,47 @@ public static class RichMessageBuilders
         };
     }
 
+    /// <summary>
+    /// Builds an encrypted <c>SecretEncryptedMessage</c> (<c>SecretEncType.EventEdit</c>) matching live
+    /// <c>WAWebEventsGenerateEventEditMessageProto</c> &amp; <c>WAWebEventEditDecryptedMsgDataConversion</c>.
+    /// Used both to edit calendar events and to cancel/update modern <c>IsScheduleCall</c> events.
+    /// </summary>
+    public static Message BuildEventEdit(
+        MessageKey eventKey,
+        Message.Types.EventMessage editedEvent,
+        long timestampMs,
+        ReadOnlySpan<byte> eventSecret32,
+        string eventCreatorJid,
+        string editorJid)
+    {
+        ArgumentNullException.ThrowIfNull(eventKey);
+        ArgumentNullException.ThrowIfNull(editedEvent);
+
+        Message innerEdit = BuildLegacyMessageEdit(
+            eventKey,
+            new Message { EventMessage = editedEvent.Clone() },
+            timestampMs);
+
+        (byte[] encPayload, byte[] iv) = AddonEncryption.EncryptSecretMessage(
+            innerEdit,
+            eventSecret32,
+            eventKey.Id,
+            eventCreatorJid,
+            editorJid,
+            AddonModificationType.EventEdit);
+
+        return new Message
+        {
+            SecretEncryptedMessage = new Message.Types.SecretEncryptedMessage
+            {
+                TargetMessageKey = eventKey.Clone(),
+                EncPayload = ByteString.CopyFrom(encPayload),
+                EncIv = ByteString.CopyFrom(iv),
+                SecretEncType = Message.Types.SecretEncryptedMessage.Types.SecretEncType.EventEdit
+            }
+        };
+    }
+
     public static Message BuildLocation(double latitude, double longitude, string? name = null, string? address = null, string? url = null, ContextInfo? contextInfo = null)
     {
         var loc = new Message.Types.LocationMessage
@@ -547,18 +607,26 @@ public static class RichMessageBuilders
         ArgumentException.ThrowIfNullOrEmpty(phoneDigits);
         string digits = new(phoneDigits.Where(char.IsDigit).ToArray());
         string formattedTel = digits.Length > 0 ? $"+{digits}" : phoneDigits;
-        var sb = new System.Text.StringBuilder();
-        sb.AppendLine("BEGIN:VCARD");
-        sb.AppendLine("VERSION:3.0");
-        sb.Append("FN:").AppendLine(displayName);
+        string escapedName = EscapeVCardValue(displayName);
+        var lines = new List<string>
+        {
+            "BEGIN:VCARD",
+            "VERSION:3.0",
+            $"FN:{escapedName}"
+        };
         if (!string.IsNullOrWhiteSpace(organization))
         {
-            sb.Append("ORG:").AppendLine(organization);
+            lines.Add($"ORG:{EscapeVCardValue(organization)}");
         }
-        sb.Append("TEL;type=CELL;type=VOICE;waid=").Append(digits).Append(':').AppendLine(formattedTel);
-        sb.Append("END:VCARD");
-        return sb.ToString();
+        lines.Add($"TEL;type=CELL;type=VOICE;waid={digits}:{formattedTel}");
+        lines.Add("END:VCARD");
+        return string.Join("\n", lines);
     }
+
+    private static string EscapeVCardValue(string value) =>
+        value.Replace("\\", "\\\\", StringComparison.Ordinal)
+             .Replace(";", "\\;", StringComparison.Ordinal)
+             .Replace(",", "\\,", StringComparison.Ordinal);
 
     public static Message BuildContact(string displayName, string vcard, ContextInfo? contextInfo = null)
     {
@@ -609,24 +677,98 @@ public static class RichMessageBuilders
     public static Message WrapViewOnce(Message inner, bool v2 = true)
     {
         ArgumentNullException.ThrowIfNull(inner);
-        var wrapped = new Message.Types.FutureProofMessage { Message = inner.Clone() };
-        return v2
-            ? new Message { ViewOnceMessageV2 = wrapped }
-            : new Message { ViewOnceMessage = wrapped };
+        MessageContextInfo? outerContextInfo = inner.MessageContextInfo?.Clone();
+        Message target = inner.Clone();
+        target.MessageContextInfo = null;
+
+        var wrapped = new Message.Types.FutureProofMessage { Message = target };
+        Message result = target.AudioMessage is { Ptt: true }
+            ? new Message { ViewOnceMessageV2Extension = wrapped }
+            : v2
+                ? new Message { ViewOnceMessageV2 = wrapped }
+                : new Message { ViewOnceMessage = wrapped };
+        if (outerContextInfo is not null)
+        {
+            result.MessageContextInfo = outerContextInfo;
+        }
+        return result;
     }
 
     /// <summary>
     /// Wraps <paramref name="inner"/> inside <c>spoilerMessage</c> matching live WA Web
-    /// <c>WAWebSpoilerFutureproofProtoUtils.createSpoilerFutureproofMessage</c>.
+    /// <c>WAWebSpoilerFutureproofProtoUtils.createSpoilerFutureproofMessage</c>,
+    /// <c>WAWebGenerateChatMessageProto</c>, and <c>WAWebE2EProtoGenerator</c>
+    /// (promoting bare <c>Conversation</c> to <c>ExtendedTextMessage</c> with <c>ContextInfo.IsSpoiler = true</c>).
     /// </summary>
     public static Message WrapSpoiler(Message inner)
     {
         ArgumentNullException.ThrowIfNull(inner);
+        MessageContextInfo? outerContextInfo = inner.MessageContextInfo?.Clone();
         Message target = inner.DocumentWithCaptionMessage?.Message is { } dwc ? dwc.Clone() : inner.Clone();
-        return new Message
+        target.MessageContextInfo = null;
+
+        if (target.HasConversation && target.ExtendedTextMessage is null)
+        {
+            target.ExtendedTextMessage = new Message.Types.ExtendedTextMessage
+            {
+                Text = target.Conversation,
+                ContextInfo = new ContextInfo { IsSpoiler = true }
+            };
+            target.ClearConversation();
+        }
+        else
+        {
+            ApplySpoilerContextFlag(target);
+        }
+
+        var wrapped = new Message
         {
             SpoilerMessage = new Message.Types.FutureProofMessage { Message = target }
         };
+        if (outerContextInfo is not null)
+        {
+            wrapped.MessageContextInfo = outerContextInfo;
+        }
+        return wrapped;
+    }
+
+    private static void ApplySpoilerContextFlag(Message target)
+    {
+        if (target.ExtendedTextMessage is { } ext)
+        {
+            ext.ContextInfo ??= new ContextInfo();
+            ext.ContextInfo.IsSpoiler = true;
+        }
+        else if (target.ImageMessage is { } img)
+        {
+            img.ContextInfo ??= new ContextInfo();
+            img.ContextInfo.IsSpoiler = true;
+        }
+        else if (target.VideoMessage is { } vid)
+        {
+            vid.ContextInfo ??= new ContextInfo();
+            vid.ContextInfo.IsSpoiler = true;
+        }
+        else if (target.PtvMessage is { } ptv)
+        {
+            ptv.ContextInfo ??= new ContextInfo();
+            ptv.ContextInfo.IsSpoiler = true;
+        }
+        else if (target.DocumentMessage is { } doc)
+        {
+            doc.ContextInfo ??= new ContextInfo();
+            doc.ContextInfo.IsSpoiler = true;
+        }
+        else if (target.AudioMessage is { } aud)
+        {
+            aud.ContextInfo ??= new ContextInfo();
+            aud.ContextInfo.IsSpoiler = true;
+        }
+        else if (target.StickerMessage is { } stk)
+        {
+            stk.ContextInfo ??= new ContextInfo();
+            stk.ContextInfo.IsSpoiler = true;
+        }
     }
 
     /// <summary>
@@ -652,7 +794,7 @@ public static class RichMessageBuilders
             Name = question,
             SelectableOptionsCount = selectableOptionsCount,
             PollContentType = Message.Types.PollContentType.Text,
-            PollType = quizCorrectOption is not null ? Message.Types.PollType.Quiz : Message.Types.PollType.Poll
+            PollType = !string.IsNullOrEmpty(quizCorrectOption) ? Message.Types.PollType.Quiz : Message.Types.PollType.Poll
         };
 
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -1087,18 +1229,26 @@ public static class RichMessageBuilders
 
     public static Message BuildBotRequestWelcomeMessage(
         Message.Types.RequestWelcomeMessageMetadata.Types.WelcomeTrigger? trigger = null,
-        Message.Types.RequestWelcomeMessageMetadata.Types.LocalChatState? localChatState = null)
+        Message.Types.RequestWelcomeMessageMetadata.Types.LocalChatState? localChatState = null,
+        string? botDeepLinkToken = null)
     {
         var proto = new Message.Types.ProtocolMessage
         {
             Type = Message.Types.ProtocolMessage.Types.Type.RequestWelcomeMessage
         };
 
-        if (trigger is not null || localChatState is not null)
+        if (trigger is not null || localChatState is not null || botDeepLinkToken is not null)
         {
             var meta = new Message.Types.RequestWelcomeMessageMetadata();
             if (trigger is { } t) meta.WelcomeTrigger = t;
             if (localChatState is { } s) meta.LocalChatState = s;
+            if (botDeepLinkToken is not null)
+            {
+                meta.BotAgentMetadata = new BotAgentMetadata
+                {
+                    DeepLinkMetadata = new BotAgentDeepLinkMetadata { Token = botDeepLinkToken }
+                };
+            }
             proto.RequestWelcomeMessageMetadata = meta;
         }
         return new Message { ProtocolMessage = proto };
@@ -1123,6 +1273,38 @@ public static class RichMessageBuilders
         return new Message { RichResponseMessage = rich };
     }
 
+    /// <summary>
+    /// Builds a modern WhatsApp scheduled call event (<c>EventMessage</c> with <c>IsScheduleCall = true</c>,
+    /// Unix-second <c>StartTime</c>, <c>IsCanceled = false</c>, and 32-byte <c>MessageSecret</c>) matching live
+    /// <c>WAWebOpenSharableEventCreateFlowAction</c> &amp; <c>WAWebEventsParseEventCreationMessageProto</c>.
+    /// </summary>
+    public static Message BuildScheduledCallEvent(
+        long scheduledTimestampMs,
+        Message.Types.ScheduledCallCreationMessage.Types.CallType callType = Message.Types.ScheduledCallCreationMessage.Types.CallType.Voice,
+        string? title = null,
+        string? joinLink = null,
+        byte[]? messageSecret32 = null)
+    {
+        long startTimeSeconds = scheduledTimestampMs > 10_000_000_000L
+            ? scheduledTimestampMs / 1000
+            : scheduledTimestampMs;
+        string resolvedTitle = !string.IsNullOrWhiteSpace(title)
+            ? title
+            : (callType == Message.Types.ScheduledCallCreationMessage.Types.CallType.Video ? "Video call" : "Voice call");
+
+        return BuildEvent(
+            name: resolvedTitle,
+            description: null,
+            startTimeSeconds: startTimeSeconds,
+            endTimeSeconds: null,
+            locationName: null,
+            joinLink: joinLink,
+            isScheduleCall: true,
+            extraGuestsAllowed: true,
+            isCanceled: false,
+            messageSecret32: messageSecret32);
+    }
+
     public static Message BuildScheduledCallCreation(
         long scheduledTimestampMs,
         Message.Types.ScheduledCallCreationMessage.Types.CallType callType,
@@ -1135,6 +1317,223 @@ public static class RichMessageBuilders
         };
         if (!string.IsNullOrEmpty(title)) msg.Title = title;
         return new Message { ScheduledCallCreationMessage = msg };
+    }
+
+    public static byte[] NormalizePttWaveform(ReadOnlySpan<byte> samples, int targetLength = 64)
+    {
+        int clampedLen = Math.Clamp(targetLength, 64, 192);
+        byte[] result = new byte[clampedLen];
+        if (samples.IsEmpty)
+        {
+            return result;
+        }
+
+        for (int i = 0; i < clampedLen; i++)
+        {
+            int srcIdx = (int)((long)i * samples.Length / clampedLen);
+            result[i] = Math.Min(samples[srcIdx], (byte)100);
+        }
+        return result;
+    }
+
+    public static Message BuildImageMessage(
+        string url,
+        string directPath,
+        string mimetype,
+        byte[] fileSha256,
+        byte[] fileEncSha256,
+        byte[] mediaKey32,
+        ulong fileLength,
+        long mediaKeyTimestampSeconds,
+        uint? width = null,
+        uint? height = null,
+        string? caption = null,
+        byte[]? jpegThumbnail = null,
+        string? thumbnailDirectPath = null,
+        byte[]? thumbnailSha256 = null,
+        byte[]? thumbnailEncSha256 = null,
+        IReadOnlyList<uint>? scanLengths = null,
+        byte[]? scansSidecar = null,
+        bool viewOnce = false,
+        ContextInfo? contextInfo = null)
+    {
+        var img = new Message.Types.ImageMessage
+        {
+            Url = url,
+            DirectPath = directPath,
+            Mimetype = mimetype,
+            FileSha256 = ByteString.CopyFrom(fileSha256),
+            FileEncSha256 = ByteString.CopyFrom(fileEncSha256),
+            MediaKey = ByteString.CopyFrom(mediaKey32),
+            FileLength = fileLength,
+            MediaKeyTimestamp = mediaKeyTimestampSeconds
+        };
+        if (width is uint w && w > 0) img.Width = w;
+        if (height is uint h && h > 0) img.Height = h;
+        if (!string.IsNullOrEmpty(caption)) img.Caption = caption;
+        if (viewOnce)
+        {
+            img.ViewOnce = true;
+        }
+        else if (jpegThumbnail is { Length: > 0 })
+        {
+            img.JpegThumbnail = ByteString.CopyFrom(jpegThumbnail);
+        }
+        if (!string.IsNullOrWhiteSpace(thumbnailDirectPath)) img.ThumbnailDirectPath = thumbnailDirectPath;
+        if (thumbnailSha256 is { Length: > 0 }) img.ThumbnailSha256 = ByteString.CopyFrom(thumbnailSha256);
+        if (thumbnailEncSha256 is { Length: > 0 }) img.ThumbnailEncSha256 = ByteString.CopyFrom(thumbnailEncSha256);
+        if (scanLengths is { Count: > 0 })
+        {
+            img.ScanLengths.AddRange(scanLengths);
+            img.FirstScanLength = scanLengths[0];
+        }
+        if (scansSidecar is { Length: > 0 }) img.ScansSidecar = ByteString.CopyFrom(scansSidecar);
+        if (contextInfo is not null) img.ContextInfo = contextInfo.Clone();
+        return new Message { ImageMessage = img };
+    }
+
+    public static Message BuildVideoMessage(
+        string url,
+        string directPath,
+        string mimetype,
+        byte[] fileSha256,
+        byte[] fileEncSha256,
+        byte[] mediaKey32,
+        ulong fileLength,
+        long mediaKeyTimestampSeconds,
+        uint seconds,
+        uint? width = null,
+        uint? height = null,
+        string? caption = null,
+        bool gifPlayback = false,
+        byte[]? streamingSidecar = null,
+        byte[]? jpegThumbnail = null,
+        string? thumbnailDirectPath = null,
+        byte[]? thumbnailSha256 = null,
+        byte[]? thumbnailEncSha256 = null,
+        bool viewOnce = false,
+        ContextInfo? contextInfo = null)
+    {
+        var vid = new Message.Types.VideoMessage
+        {
+            Url = url,
+            DirectPath = directPath,
+            Mimetype = mimetype,
+            FileSha256 = ByteString.CopyFrom(fileSha256),
+            FileEncSha256 = ByteString.CopyFrom(fileEncSha256),
+            MediaKey = ByteString.CopyFrom(mediaKey32),
+            FileLength = fileLength,
+            MediaKeyTimestamp = mediaKeyTimestampSeconds,
+            Seconds = seconds,
+            GifPlayback = gifPlayback
+        };
+        if (width is uint w && w > 0) vid.Width = w;
+        if (height is uint h && h > 0) vid.Height = h;
+        if (!string.IsNullOrEmpty(caption)) vid.Caption = caption;
+        if (streamingSidecar is { Length: > 0 }) vid.StreamingSidecar = ByteString.CopyFrom(streamingSidecar);
+        if (viewOnce)
+        {
+            vid.ViewOnce = true;
+        }
+        else if (jpegThumbnail is { Length: > 0 })
+        {
+            vid.JpegThumbnail = ByteString.CopyFrom(jpegThumbnail);
+        }
+        if (!string.IsNullOrWhiteSpace(thumbnailDirectPath)) vid.ThumbnailDirectPath = thumbnailDirectPath;
+        if (thumbnailSha256 is { Length: > 0 }) vid.ThumbnailSha256 = ByteString.CopyFrom(thumbnailSha256);
+        if (thumbnailEncSha256 is { Length: > 0 }) vid.ThumbnailEncSha256 = ByteString.CopyFrom(thumbnailEncSha256);
+        if (contextInfo is not null) vid.ContextInfo = contextInfo.Clone();
+        return new Message { VideoMessage = vid };
+    }
+
+    public static Message BuildAudioMessage(
+        string url,
+        string directPath,
+        string mimetype,
+        byte[] fileSha256,
+        byte[] fileEncSha256,
+        byte[] mediaKey32,
+        ulong fileLength,
+        long mediaKeyTimestampSeconds,
+        uint seconds,
+        bool ptt = false,
+        byte[]? streamingSidecar = null,
+        byte[]? waveform = null,
+        bool viewOnce = false,
+        ContextInfo? contextInfo = null)
+    {
+        var aud = new Message.Types.AudioMessage
+        {
+            Url = url,
+            DirectPath = directPath,
+            Mimetype = mimetype,
+            FileSha256 = ByteString.CopyFrom(fileSha256),
+            FileEncSha256 = ByteString.CopyFrom(fileEncSha256),
+            MediaKey = ByteString.CopyFrom(mediaKey32),
+            FileLength = fileLength,
+            MediaKeyTimestamp = mediaKeyTimestampSeconds,
+            Ptt = ptt,
+            Seconds = seconds
+        };
+        if (streamingSidecar is { Length: > 0 }) aud.StreamingSidecar = ByteString.CopyFrom(streamingSidecar);
+        if (waveform is { Length: > 0 })
+        {
+            aud.Waveform = ByteString.CopyFrom(waveform.Length is >= 64 and <= 192
+                ? waveform
+                : NormalizePttWaveform(waveform));
+        }
+        if (viewOnce) aud.ViewOnce = true;
+        if (contextInfo is not null) aud.ContextInfo = contextInfo.Clone();
+        return new Message { AudioMessage = aud };
+    }
+
+    public static Message BuildDocumentMessage(
+        string url,
+        string directPath,
+        string mimetype,
+        string fileName,
+        byte[] fileSha256,
+        byte[] fileEncSha256,
+        byte[] mediaKey32,
+        ulong fileLength,
+        long mediaKeyTimestampSeconds,
+        string? title = null,
+        string? caption = null,
+        uint? pageCount = null,
+        byte[]? jpegThumbnail = null,
+        string? thumbnailDirectPath = null,
+        byte[]? thumbnailSha256 = null,
+        byte[]? thumbnailEncSha256 = null,
+        uint? thumbnailWidth = null,
+        uint? thumbnailHeight = null,
+        ContextInfo? contextInfo = null)
+    {
+        var doc = new Message.Types.DocumentMessage
+        {
+            Url = url,
+            DirectPath = directPath,
+            Mimetype = mimetype,
+            Title = title ?? fileName,
+            FileName = fileName,
+            FileSha256 = ByteString.CopyFrom(fileSha256),
+            FileEncSha256 = ByteString.CopyFrom(fileEncSha256),
+            MediaKey = ByteString.CopyFrom(mediaKey32),
+            FileLength = fileLength,
+            MediaKeyTimestamp = mediaKeyTimestampSeconds
+        };
+        if (!string.IsNullOrEmpty(caption)) doc.Caption = caption;
+        if (pageCount is uint pc && pc > 0) doc.PageCount = pc;
+        if (jpegThumbnail is { Length: > 0 }) doc.JpegThumbnail = ByteString.CopyFrom(jpegThumbnail);
+        if (!string.IsNullOrWhiteSpace(thumbnailDirectPath)) doc.ThumbnailDirectPath = thumbnailDirectPath;
+        if (thumbnailSha256 is { Length: > 0 }) doc.ThumbnailSha256 = ByteString.CopyFrom(thumbnailSha256);
+        if (thumbnailEncSha256 is { Length: > 0 }) doc.ThumbnailEncSha256 = ByteString.CopyFrom(thumbnailEncSha256);
+        if (thumbnailWidth is uint tw && tw > 0) doc.ThumbnailWidth = tw;
+        if (thumbnailHeight is uint th && th > 0) doc.ThumbnailHeight = th;
+        if (contextInfo is not null) doc.ContextInfo = contextInfo.Clone();
+        var inner = new Message { DocumentMessage = doc };
+        return !string.IsNullOrEmpty(caption)
+            ? new Message { DocumentWithCaptionMessage = new Message.Types.FutureProofMessage { Message = inner } }
+            : inner;
     }
 
     public static Message BuildScheduledCallEdit(

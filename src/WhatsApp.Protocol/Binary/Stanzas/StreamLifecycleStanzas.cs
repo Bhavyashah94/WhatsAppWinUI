@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 
 namespace WhatsApp.Protocol.Binary.Stanzas;
 
@@ -139,15 +140,24 @@ public sealed record OfflinePreviewInfo(
     int Calls,
     int Statuses);
 
+public sealed record RecoveryNonceInfo(string Code, int UseCase);
+
 public sealed record InfoBulletinPayload(
     IReadOnlyList<DirtyBit> DirtyBits,
     byte[]? EdgeRoutingInfo,
     OfflinePreviewInfo? OfflinePreview,
-    int? OfflineCompletedCount);
+    int? OfflineCompletedCount,
+    string? EdgeRoutingDomain = null,
+    bool PriorityOfflineComplete = false,
+    IReadOnlyList<string>? TosNoticeIds = null,
+    IReadOnlyDictionary<string, long>? ThreadMetadataChatTimestamps = null,
+    long? ClientExpirationTime = null,
+    RecoveryNonceInfo? RecoveryNonce = null);
 
 /// <summary>
 /// Parses inbound <c>&lt;ib&gt;</c> bulletin children (<c>dirty</c>, <c>edge_routing</c>,
-/// <c>offline_preview</c>, and <c>offline</c>).
+/// <c>offline_preview</c>, <c>offline</c>, <c>priority_offline_complete</c>, <c>tos</c>,
+/// <c>thread_metadata</c>, <c>client_expiration</c>, and <c>recovery_nonce</c>).
 /// </summary>
 public static class InfoBulletinStanza
 {
@@ -157,8 +167,14 @@ public static class InfoBulletinStanza
 
         var dirtyBits = new List<DirtyBit>();
         byte[]? edgeRouting = null;
+        string? edgeRoutingDomain = null;
         OfflinePreviewInfo? preview = null;
         int? offlineCount = null;
+        bool priorityOfflineComplete = false;
+        List<string>? tosNoticeIds = null;
+        Dictionary<string, long>? threadMetadata = null;
+        long? clientExpirationTime = null;
+        RecoveryNonceInfo? recoveryNonce = null;
 
         if (ibNode.Content is NodeContent.NodesContent children)
         {
@@ -186,6 +202,7 @@ public static class InfoBulletinStanza
                         {
                             edgeRouting = routingBytes.Bytes;
                         }
+                        edgeRoutingDomain = ReadTextContent(child.GetChild("dns_domain"));
                         break;
 
                     case "offline_preview":
@@ -202,12 +219,79 @@ public static class InfoBulletinStanza
                     case "offline":
                         offlineCount = ParseIntAttr(child, "count");
                         break;
+
+                    case "priority_offline_complete":
+                        priorityOfflineComplete = true;
+                        break;
+
+                    case "tos":
+                        if (child.Content is NodeContent.NodesContent tosChildren)
+                        {
+                            foreach (Node notice in tosChildren.Nodes)
+                            {
+                                if (notice.Tag == "notice" && notice.GetAttr("id") is { Length: > 0 } noticeId)
+                                {
+                                    tosNoticeIds ??= new List<string>();
+                                    tosNoticeIds.Add(noticeId);
+                                }
+                            }
+                        }
+                        break;
+
+                    case "thread_metadata":
+                        if (child.Content is NodeContent.NodesContent metaChildren)
+                        {
+                            foreach (Node item in metaChildren.Nodes)
+                            {
+                                if (item.Tag == "item"
+                                    && item.GetAttr("from") is { Length: > 0 } chatJid
+                                    && long.TryParse(item.GetAttr("t"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long chatTs))
+                                {
+                                    threadMetadata ??= new Dictionary<string, long>(StringComparer.Ordinal);
+                                    threadMetadata[chatJid] = chatTs;
+                                }
+                            }
+                        }
+                        break;
+
+                    case "client_expiration":
+                        if (long.TryParse(child.GetAttr("t"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long expT)
+                            && expT >= 0)
+                        {
+                            clientExpirationTime = expT;
+                        }
+                        break;
+
+                    case "recovery_nonce":
+                        if (child.GetAttr("code") is { Length: > 0 } nonceCode
+                            && int.TryParse(child.GetAttr("use_case"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int useCase))
+                        {
+                            recoveryNonce = new RecoveryNonceInfo(nonceCode, useCase);
+                        }
+                        break;
                 }
             }
         }
 
-        return new InfoBulletinPayload(dirtyBits, edgeRouting, preview, offlineCount);
+        return new InfoBulletinPayload(
+            dirtyBits,
+            edgeRouting,
+            preview,
+            offlineCount,
+            edgeRoutingDomain,
+            priorityOfflineComplete,
+            tosNoticeIds,
+            threadMetadata,
+            clientExpirationTime,
+            recoveryNonce);
     }
+
+    private static string? ReadTextContent(Node? node) => node?.Content switch
+    {
+        NodeContent.StringContent s when s.Text.Length > 0 => s.Text,
+        NodeContent.BytesContent b when b.Bytes.Length > 0 => Encoding.UTF8.GetString(b.Bytes),
+        _ => null,
+    };
 
     private static int ParseIntAttr(Node node, string attr) =>
         int.TryParse(node.GetAttr(attr), NumberStyles.Integer, CultureInfo.InvariantCulture, out int val)

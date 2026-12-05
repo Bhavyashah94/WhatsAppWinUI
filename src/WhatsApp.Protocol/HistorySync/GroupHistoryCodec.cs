@@ -140,11 +140,12 @@ public static class GroupHistoryCodec
                 continue;
             }
 
-            if (item.Status is not (
-                WebMessageInfo.Types.Status.ServerAck
+            bool statusOk = item.Status is WebMessageInfo.Types.Status.ServerAck
                 or WebMessageInfo.Types.Status.DeliveryAck
                 or WebMessageInfo.Types.Status.Read
-                or WebMessageInfo.Types.Status.Played))
+                or WebMessageInfo.Types.Status.Played
+                || (!key.FromMe && item.Status == WebMessageInfo.Types.Status.Pending);
+            if (!statusOk)
             {
                 continue;
             }
@@ -265,6 +266,18 @@ public static class GroupHistoryCodec
         ArgumentNullException.ThrowIfNull(fileEncSha256);
         ArgumentNullException.ThrowIfNull(mediaKey32);
         ArgumentNullException.ThrowIfNull(metadata);
+        if (fileSha256.Length != 32)
+        {
+            throw new ArgumentException("SHA-256 hash must be 32 bytes.", nameof(fileSha256));
+        }
+        if (fileEncSha256.Length != 32)
+        {
+            throw new ArgumentException("Encrypted SHA-256 hash must be 32 bytes.", nameof(fileEncSha256));
+        }
+        if (mediaKey32.Length != 32)
+        {
+            throw new ArgumentException("Media key must be 32 bytes.", nameof(mediaKey32));
+        }
 
         return new Message
         {
@@ -292,6 +305,87 @@ public static class GroupHistoryCodec
                 MessageHistoryMetadata = metadata.Clone()
             }
         };
+    }
+
+    public static bool TryValidateMetadata(Message.Types.MessageHistoryMetadata? metadata, out string? errorCode)
+    {
+        if (metadata is null)
+        {
+            errorCode = "message_history_missing_metadata";
+            return false;
+        }
+        if (metadata.HistoryReceivers.Count == 0)
+        {
+            errorCode = "message_history_invalid_receivers_length";
+            return false;
+        }
+        if (!metadata.HasOldestMessageTimestampInWindow)
+        {
+            errorCode = "message_history_missing_oldest_timestamp";
+            return false;
+        }
+        if (!metadata.HasMessageCount || metadata.MessageCount <= 0)
+        {
+            errorCode = "message_history_invalid_message_count";
+            return false;
+        }
+        errorCode = null;
+        return true;
+    }
+
+    public static bool TryValidateBundle(Message.Types.MessageHistoryBundle? bundle, out string? errorCode)
+    {
+        if (bundle is null)
+        {
+            errorCode = "message_history_missing_bundle";
+            return false;
+        }
+        if (!bundle.HasMimetype)
+        {
+            errorCode = "message_history_missing_mimetype";
+            return false;
+        }
+        if (!string.Equals(bundle.Mimetype, "application/protobuf", StringComparison.Ordinal))
+        {
+            errorCode = "message_history_invalid_mimetype";
+            return false;
+        }
+        if (!bundle.HasFileSha256)
+        {
+            errorCode = "message_history_missing_file_sha256";
+            return false;
+        }
+        if (bundle.FileSha256.Length != 32)
+        {
+            errorCode = "message_history_invalid_file_sha256_length";
+            return false;
+        }
+        if (!bundle.HasMediaKey)
+        {
+            errorCode = "message_history_missing_media_key";
+            return false;
+        }
+        if (bundle.MediaKey.Length != 32)
+        {
+            errorCode = "message_history_invalid_media_key_length";
+            return false;
+        }
+        if (!bundle.HasFileEncSha256)
+        {
+            errorCode = "message_history_missing_file_enc_sha256";
+            return false;
+        }
+        if (bundle.FileEncSha256.Length != 32)
+        {
+            errorCode = "message_history_invalid_file_enc_sha256_length";
+            return false;
+        }
+        return TryValidateMetadata(bundle.MessageHistoryMetadata, out errorCode);
+    }
+
+    public static bool TryValidateNotice(Message.Types.MessageHistoryNotice? notice, out string? errorCode)
+    {
+        return TryValidateMetadata(notice?.MessageHistoryMetadata, out errorCode);
     }
 
     private static bool IsShareablePlainText(Message msg)

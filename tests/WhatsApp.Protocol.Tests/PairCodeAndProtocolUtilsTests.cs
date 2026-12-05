@@ -229,4 +229,30 @@ public sealed class PairCodeAndProtocolUtilsTests
         Assert.AreEqual(1700000000L, liveTc[0].Timestamp);
         CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5 }, liveTc[0].Token);
     }
+
+    [TestMethod]
+    public void PairCodeCrypto_AesCtr_Wraps64BitCounterWithoutCarryingIntoUpper64Bits()
+    {
+        const string code = "ABCD2345";
+        byte[] salt = Enumerable.Repeat((byte)0x11, 32).ToArray();
+        byte[] iv =
+        [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+        ];
+        byte[] ivSecondBlockExpected =
+        [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ];
+        byte[] zeros = new byte[32];
+
+        byte[] wrapped = PairCodeCrypto.EncryptEphemeralPublicKey(zeros, code, salt, iv);
+        byte[] key = PairCodeCrypto.DeriveKey(code, salt);
+        using var aes = Aes.Create();
+        aes.Key = key;
+        byte[] expectedSecondBlock = aes.EncryptEcb(ivSecondBlockExpected, PaddingMode.None);
+
+        CollectionAssert.AreEqual(expectedSecondBlock, wrapped.AsSpan(32 + 16 + 16, 16).ToArray());
+    }
 }

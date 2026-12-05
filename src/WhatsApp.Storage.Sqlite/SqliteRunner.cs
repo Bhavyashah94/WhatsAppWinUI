@@ -5,7 +5,7 @@ namespace WhatsApp.Storage.Sqlite;
 /// <summary>
 /// Thread-safe WAL SQLite connection, migration gate, and BEGIN IMMEDIATE retry runner.
 /// </summary>
-internal sealed class SqliteRunner
+internal sealed class SqliteRunner : IDisposable, IAsyncDisposable
 {
     private const int SqliteBusy = 5;
     private const int SqliteLocked = 6;
@@ -16,6 +16,7 @@ internal sealed class SqliteRunner
     private readonly SemaphoreSlim _initGate = new(1, 1);
     private SqliteConnection? _memoryAnchorConnection;
     private volatile bool _initialized;
+    private int _disposed;
 
     public SqliteRunner(SqliteOptions options)
     {
@@ -24,6 +25,9 @@ internal sealed class SqliteRunner
         {
             throw new ArgumentException("Database path cannot be empty.", nameof(options));
         }
+
+        ArgumentOutOfRangeException.ThrowIfNegative(options.BusyTimeoutMs);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MaxLockRetries);
 
         _options = options;
         _isMemoryDatabase = options.DatabasePath.Equals(":memory:", StringComparison.OrdinalIgnoreCase);
@@ -57,6 +61,9 @@ internal sealed class SqliteRunner
 
     public async Task EnsureInitializedAsync(CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ct.ThrowIfCancellationRequested();
+
         if (_initialized)
         {
             return;
@@ -65,6 +72,8 @@ internal sealed class SqliteRunner
         await _initGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             if (_initialized)
             {
                 return;
@@ -72,21 +81,45 @@ internal sealed class SqliteRunner
 
             if (_isMemoryDatabase && _memoryAnchorConnection is null)
             {
-                _memoryAnchorConnection = await OpenConfiguredConnectionAsync(configureJournalMode: false, ct).ConfigureAwait(false);
+                var anchor = await OpenConfiguredConnectionAsync(configureJournalMode: false, ct).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    await anchor.DisposeAsync().ConfigureAwait(false);
+                    throw new ObjectDisposedException(nameof(SqliteRunner));
+                }
+
+                _memoryAnchorConnection = anchor;
             }
 
-            await using var conn = await OpenConfiguredConnectionAsync(configureJournalMode: true, ct).ConfigureAwait(false);
-            await SqliteMigrations.ApplyPendingAsync(conn, ct).ConfigureAwait(false);
+            await ExecuteWithRetryAsync(async token =>
+            {
+                await using var conn = await OpenConfiguredConnectionAsync(configureJournalMode: true, token).ConfigureAwait(false);
+                await SqliteMigrations.ApplyPendingAsync(conn, token).ConfigureAwait(false);
+                return true;
+            }, ct).ConfigureAwait(false);
+
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             _initialized = true;
         }
         finally
         {
-            _initGate.Release();
+            try
+            {
+                _initGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose() may run concurrently and dispose _initGate.
+            }
         }
     }
 
     public async Task<T> RunReadAsync<T>(Func<SqliteConnection, CancellationToken, Task<T>> action, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(action);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ct.ThrowIfCancellationRequested();
+
         await EnsureInitializedAsync(ct).ConfigureAwait(false);
 
         return await ExecuteWithRetryAsync(async token =>
@@ -96,15 +129,22 @@ internal sealed class SqliteRunner
         }, ct).ConfigureAwait(false);
     }
 
-    public Task RunWriteTransactionAsync(Func<SqliteConnection, CancellationToken, Task> action, CancellationToken ct = default) =>
-        RunWriteTransactionAsync<bool>(async (conn, token) =>
+    public Task RunWriteTransactionAsync(Func<SqliteConnection, CancellationToken, Task> action, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        return RunWriteTransactionAsync<bool>(async (conn, token) =>
         {
             await action(conn, token).ConfigureAwait(false);
             return true;
         }, ct);
+    }
 
     public async Task<T> RunWriteTransactionAsync<T>(Func<SqliteConnection, CancellationToken, Task<T>> action, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(action);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ct.ThrowIfCancellationRequested();
+
         await EnsureInitializedAsync(ct).ConfigureAwait(false);
 
         return await ExecuteWithRetryAsync(async token =>
@@ -154,17 +194,17 @@ internal sealed class SqliteRunner
             if (configureJournalMode && _options.EnableWal && !_isMemoryDatabase)
             {
                 pragmaCmd.CommandText = $"""
+                    PRAGMA busy_timeout = {_options.BusyTimeoutMs};
                     PRAGMA journal_mode = WAL;
                     PRAGMA synchronous = NORMAL;
                     PRAGMA foreign_keys = ON;
-                    PRAGMA busy_timeout = {_options.BusyTimeoutMs};
                     """;
             }
             else
             {
                 pragmaCmd.CommandText = $"""
-                    PRAGMA foreign_keys = ON;
                     PRAGMA busy_timeout = {_options.BusyTimeoutMs};
+                    PRAGMA foreign_keys = ON;
                     """;
             }
             await pragmaCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -179,8 +219,9 @@ internal sealed class SqliteRunner
 
     private async Task<T> ExecuteWithRetryAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)
     {
-        int maxAttempts = Math.Max(1, _options.MaxLockRetries + 1);
-        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        ct.ThrowIfCancellationRequested();
+        long maxAttempts = (long)_options.MaxLockRetries + 1;
+        for (long attempt = 0; attempt < maxAttempts; attempt++)
         {
             try
             {
@@ -188,7 +229,7 @@ internal sealed class SqliteRunner
             }
             catch (SqliteException ex) when (IsRetriableLockError(ex) && attempt < maxAttempts - 1)
             {
-                int delayMs = Math.Min(200, 5 * (1 << Math.Min(attempt, 5)));
+                int delayMs = Math.Min(200, 5 * (1 << (int)Math.Min(attempt, 5)));
                 await Task.Delay(delayMs, ct).ConfigureAwait(false);
             }
         }
@@ -196,17 +237,78 @@ internal sealed class SqliteRunner
         throw new InvalidOperationException("Unreachable retry exhaustion.");
     }
 
-    internal static bool IsRetriableLockError(SqliteException ex) =>
-        ex.SqliteErrorCode == SqliteBusy ||
-        ex.SqliteErrorCode == SqliteLocked ||
-        ex.Message.Contains("locked", StringComparison.OrdinalIgnoreCase) ||
-        ex.Message.Contains("busy", StringComparison.OrdinalIgnoreCase);
+    internal static bool IsRetriableLockError(SqliteException ex)
+    {
+        int primary = ex.SqliteErrorCode & 0xFF;
+        int extendedPrimary = ex.SqliteExtendedErrorCode & 0xFF;
+        return primary == SqliteBusy ||
+               primary == SqliteLocked ||
+               extendedPrimary == SqliteBusy ||
+               extendedPrimary == SqliteLocked;
+    }
 
     public void Dispose()
     {
-        _memoryAnchorConnection?.Dispose();
-        _memoryAnchorConnection = null;
-        SqliteConnection.ClearAllPools();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _memoryAnchorConnection, null)?.Dispose();
+        if (!_isMemoryDatabase)
+        {
+            using var poolConn = new SqliteConnection(_connectionString);
+            SqliteConnection.ClearPool(poolConn);
+        }
+
         _initGate.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        bool entered = false;
+        try
+        {
+            await _initGate.WaitAsync().ConfigureAwait(false);
+            entered = true;
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        try
+        {
+            SqliteConnection? anchor = Interlocked.Exchange(ref _memoryAnchorConnection, null);
+            if (anchor is not null)
+            {
+                await anchor.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (!_isMemoryDatabase)
+            {
+                using var poolConn = new SqliteConnection(_connectionString);
+                SqliteConnection.ClearPool(poolConn);
+            }
+        }
+        finally
+        {
+            if (entered)
+            {
+                try
+                {
+                    _initGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            _initGate.Dispose();
+        }
     }
 }

@@ -14,17 +14,20 @@ public sealed class PresenceClient
     private readonly IWhatsAppBackend _backend;
     private readonly DeviceCredentials _credentials;
     private readonly Func<WhatsAppEvent, ValueTask> _emitEvent;
+    private readonly TimeProvider _timeProvider;
 
     public PresenceClient(
         NoiseSessionSocket socket,
         IWhatsAppBackend backend,
         DeviceCredentials credentials,
-        Func<WhatsAppEvent, ValueTask> emitEvent)
+        Func<WhatsAppEvent, ValueTask> emitEvent,
+        TimeProvider? timeProvider = null)
     {
         _socket = socket ?? throw new ArgumentNullException(nameof(socket));
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _credentials = credentials ?? throw new ArgumentNullException(nameof(credentials));
         _emitEvent = emitEvent ?? throw new ArgumentNullException(nameof(emitEvent));
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public Task SetAvailabilityAsync(PresenceStatus status, string? pushName = null, CancellationToken ct = default)
@@ -58,7 +61,7 @@ public sealed class PresenceClient
 
     public async ValueTask<bool> HandlePresenceStanzaAsync(Node stanza, CancellationToken ct = default)
     {
-        ParsedPresenceStanza? parsed = PresenceStanzas.ParseIncomingPresence(stanza);
+        ParsedPresenceStanza? parsed = PresenceStanzas.ParseIncomingPresence(stanza, _timeProvider);
         if (parsed is null)
         {
             return false;
@@ -67,7 +70,9 @@ public sealed class PresenceClient
         await _emitEvent(new PresenceUpdateEvent(
             parsed.From.ToNonAdString(),
             parsed.Status == PresenceStatus.Available,
-            parsed.LastSeenSeconds)).ConfigureAwait(false);
+            parsed.LastSeenSeconds,
+            parsed.IsDenied,
+            parsed.GroupCount)).ConfigureAwait(false);
         return true;
     }
 

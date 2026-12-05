@@ -131,7 +131,7 @@ public readonly record struct Jid(string User, Server Server, byte Agent = 0, us
         string userPart = s[..atIndex];
         string serverPart = s[(atIndex + 1)..];
 
-        if (!ServerExtensions.TryParseServer(serverPart, out var server))
+        if (string.IsNullOrEmpty(userPart) || !ServerExtensions.TryParseServer(serverPart, out var server))
         {
             return false;
         }
@@ -146,6 +146,7 @@ public readonly record struct Jid(string User, Server Server, byte Agent = 0, us
             {
                 lidUser = userPart[..colonIdx];
             }
+            if (string.IsNullOrEmpty(lidUser)) return false;
             jid = new Jid(lidUser, Server.Lid, 0, lidDevice);
             return true;
         }
@@ -159,6 +160,26 @@ public readonly record struct Jid(string User, Server Server, byte Agent = 0, us
             userBeforeColon = userPart[..colon];
         }
 
+        if (server == Server.Interop)
+        {
+            ushort integrator = 0;
+            string interopUser = userBeforeColon;
+            int dash = userBeforeColon.IndexOf('-');
+            if (dash >= 0)
+            {
+                if (dash == 0 || dash + 1 >= userBeforeColon.Length
+                    || !ushort.TryParse(userBeforeColon[..dash], out var parsedIntegrator))
+                {
+                    return false;
+                }
+                integrator = parsedIntegrator;
+                interopUser = userBeforeColon[(dash + 1)..];
+            }
+            if (string.IsNullOrEmpty(interopUser)) return false;
+            jid = new Jid(interopUser, Server.Interop, 0, device, integrator);
+            return true;
+        }
+
         byte agent = 0;
         string finalUser = userBeforeColon;
         int dot = userBeforeColon.LastIndexOf('.');
@@ -167,6 +188,8 @@ public readonly record struct Jid(string User, Server Server, byte Agent = 0, us
             agent = parsedAgent;
             finalUser = userBeforeColon[..dot];
         }
+
+        if (string.IsNullOrEmpty(finalUser)) return false;
 
         jid = new Jid(finalUser, server, agent, device);
         return true;
@@ -179,7 +202,12 @@ public readonly record struct Jid(string User, Server Server, byte Agent = 0, us
             return Server.ToServerString();
         }
 
-        var sb = new System.Text.StringBuilder(User);
+        var sb = new System.Text.StringBuilder();
+        if (Server == Server.Interop && Integrator > 0)
+        {
+            sb.Append(Integrator).Append('-');
+        }
+        sb.Append(User);
         if (Agent > 0 && Server.RendersAgent())
         {
             sb.Append('.').Append(Agent);
@@ -192,11 +220,29 @@ public readonly record struct Jid(string User, Server Server, byte Agent = 0, us
         return sb.ToString();
     }
 
-    public Jid ToNonAd() => new(User, Server);
-    public string ToNonAdString() => $"{User}@{Server.ToServerString()}";
+    public Jid ToNonAd() => Server switch
+    {
+        Server.Hosted => new(User, Server.Pn),
+        Server.HostedLid => new(User, Server.Lid),
+        Server.Interop => new(User, Server.Interop, Integrator: Integrator),
+        _ => new(User, Server)
+    };
+
+    public string ToNonAdString() => ToNonAd().ToString();
     public bool IsNewsletter() => Server == Server.Newsletter;
     public bool IsFbidBot() => Server == Server.Bot && Device == 0;
     public bool IsPnBot() => Server == Server.Pn && Device == 0
-        && (User.StartsWith("1313555", StringComparison.Ordinal) || User.StartsWith("131655500", StringComparison.Ordinal));
+        && User.Length == 11
+        && (User.StartsWith("1313555", StringComparison.Ordinal) || User.StartsWith("131655500", StringComparison.Ordinal))
+        && IsAllAsciiDigits(User);
     public bool IsBot() => IsFbidBot() || IsPnBot();
+
+    private static bool IsAllAsciiDigits(string s)
+    {
+        foreach (char c in s)
+        {
+            if (!char.IsAsciiDigit(c)) return false;
+        }
+        return true;
+    }
 }

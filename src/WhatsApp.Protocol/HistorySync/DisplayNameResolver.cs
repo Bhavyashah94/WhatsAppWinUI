@@ -15,18 +15,25 @@ public static class DisplayNameResolver
     {
         if (string.IsNullOrWhiteSpace(jid)) return string.Empty;
 
+        string trimmedJid = jid.Trim();
+
         // 1. Group Chat (@g.us): Group Subject takes highest priority
-        if (isGroup || jid.EndsWith("@g.us", StringComparison.OrdinalIgnoreCase))
+        if (isGroup || trimmedJid.EndsWith("@g.us", StringComparison.OrdinalIgnoreCase))
         {
-            if (groupRegistry != null && groupRegistry.TryGet(jid, out var group) && group != null && !string.IsNullOrWhiteSpace(group.Subject))
+            if (groupRegistry != null && groupRegistry.TryGet(trimmedJid, out var group) && group != null && !string.IsNullOrWhiteSpace(group.Subject))
             {
                 return group.Subject;
             }
-            return ExtractUser(jid);
+            if (contactRegistry != null && contactRegistry.TryGet(trimmedJid, out var groupContact) && groupContact != null && !string.IsNullOrWhiteSpace(groupContact.Name))
+            {
+                return groupContact.Name;
+            }
+            return ExtractUser(trimmedJid);
         }
 
         // 2. Direct Contact: Address Book Name takes priority over Pushname
-        if (contactRegistry != null && contactRegistry.TryGet(jid, out var directContact) && directContact != null)
+        ContactRecord? directContact = null;
+        if (contactRegistry != null && contactRegistry.TryGet(trimmedJid, out directContact) && directContact != null)
         {
             if (!string.IsNullOrWhiteSpace(directContact.Name))
             {
@@ -38,48 +45,71 @@ public static class DisplayNameResolver
             }
         }
 
-        // 3. LID Address (@lid): Resolve cryptographic mapping to Phone Number
-        if (jid.EndsWith("@lid", StringComparison.OrdinalIgnoreCase) && lidPnCache != null && lidPnCache.TryGetPn(jid, out var pn) && !string.IsNullOrWhiteSpace(pn))
+        // 3. LID Address (@lid / @hosted.lid): Resolve cryptographic mapping to Phone Number
+        bool isLid = trimmedJid.EndsWith("@lid", StringComparison.OrdinalIgnoreCase) ||
+                     trimmedJid.EndsWith("@hosted.lid", StringComparison.OrdinalIgnoreCase);
+        if (isLid)
         {
-            // Check if address book has a name mapped to the resolved phone number
-            if (contactRegistry != null && contactRegistry.TryGet(pn, out var pnContact) && pnContact != null)
+            string? resolvedPn = null;
+            if (lidPnCache != null && lidPnCache.TryGetPn(trimmedJid, out var cachedPn) && !string.IsNullOrWhiteSpace(cachedPn))
             {
-                if (!string.IsNullOrWhiteSpace(pnContact.Name))
-                {
-                    return pnContact.Name;
-                }
-                if (!string.IsNullOrWhiteSpace(pnContact.Pushname))
-                {
-                    return pnContact.Pushname;
-                }
+                resolvedPn = cachedPn;
+            }
+            else if (!string.IsNullOrWhiteSpace(directContact?.PhoneNumber))
+            {
+                resolvedPn = directContact.PhoneNumber;
             }
 
-            return FormatPhoneNumber(pn);
+            if (!string.IsNullOrWhiteSpace(resolvedPn))
+            {
+                // Check if address book has a name mapped to the resolved phone number
+                if (contactRegistry != null && contactRegistry.TryGet(resolvedPn, out var pnContact) && pnContact != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(pnContact.Name))
+                    {
+                        return pnContact.Name;
+                    }
+                    if (!string.IsNullOrWhiteSpace(pnContact.Pushname))
+                    {
+                        return pnContact.Pushname;
+                    }
+                }
+
+                return FormatPhoneNumber(resolvedPn);
+            }
         }
 
-        // 4. Standard Phone Number JID (@s.whatsapp.net or @c.us): format as international number
-        if (jid.EndsWith("@s.whatsapp.net", StringComparison.OrdinalIgnoreCase) || jid.EndsWith("@c.us", StringComparison.OrdinalIgnoreCase))
+        // 4. Standard Phone Number JID (@s.whatsapp.net, @c.us, @hosted): format as international number
+        if (trimmedJid.EndsWith("@s.whatsapp.net", StringComparison.OrdinalIgnoreCase) ||
+            trimmedJid.EndsWith("@c.us", StringComparison.OrdinalIgnoreCase) ||
+            trimmedJid.EndsWith("@hosted", StringComparison.OrdinalIgnoreCase))
         {
-            return FormatPhoneNumber(jid);
+            return FormatPhoneNumber(trimmedJid);
         }
 
         // 5. Last resort fallback: raw user ID string
-        return ExtractUser(jid);
+        return ExtractUser(trimmedJid);
     }
 
     /// <summary>
     /// Formats E.164 phone numbers into readable international format (e.g. +91 98765 43210).
     /// </summary>
-    public static string FormatPhoneNumber(string jidOrPhone)
+    public static string FormatPhoneNumber(string? jidOrPhone)
     {
-        if (jidOrPhone.EndsWith("@g.us", StringComparison.OrdinalIgnoreCase) ||
-            jidOrPhone.EndsWith("@lid", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(jidOrPhone)) return string.Empty;
+
+        string trimmed = jidOrPhone.Trim();
+        if (trimmed.EndsWith("@g.us", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("@lid", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("@hosted.lid", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("@newsletter", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("@broadcast", StringComparison.OrdinalIgnoreCase))
         {
-            return ExtractUser(jidOrPhone);
+            return ExtractUser(trimmed);
         }
 
-        string raw = ExtractUser(jidOrPhone);
-        if (string.IsNullOrWhiteSpace(raw)) return jidOrPhone;
+        string raw = ExtractUser(trimmed);
+        if (string.IsNullOrWhiteSpace(raw)) return trimmed;
 
         string digits = new string(raw.Where(char.IsDigit).ToArray());
         if (digits.Length == 0) return raw;
@@ -106,6 +136,8 @@ public static class DisplayNameResolver
     private static string ExtractUser(string jid)
     {
         int atIndex = jid.IndexOf('@');
-        return atIndex != -1 ? jid[..atIndex] : jid;
+        string userPart = atIndex != -1 ? jid[..atIndex] : jid;
+        int colonIndex = userPart.IndexOf(':');
+        return colonIndex != -1 ? userPart[..colonIndex] : userPart;
     }
 }

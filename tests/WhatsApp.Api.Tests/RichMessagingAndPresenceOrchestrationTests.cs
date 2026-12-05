@@ -224,6 +224,88 @@ public sealed class RichMessagingAndPresenceOrchestrationTests
             aliceWire.SendServerNode(new Node("chatstate", new Dictionary<string, NodeValue> { ["from"] = bobJid }, csStanza.Content));
             ChatStateEvent csEvt = await ReadEventAsync<ChatStateEvent>(aliceEvents.Reader);
             Assert.AreEqual("recording_audio", csEvt.Activity);
+
+            // Denied last-seen & group presence count propagation
+            aliceWire.SendServerNode(new Node("presence", new Dictionary<string, NodeValue>
+            {
+                ["from"] = bobJid, ["type"] = "unavailable", ["last"] = "deny"
+            }));
+            PresenceUpdateEvent deniedEvt = await ReadEventAsync<PresenceUpdateEvent>(aliceEvents.Reader);
+            Assert.IsFalse(deniedEvt.Available);
+            Assert.IsTrue(deniedEvt.IsDenied);
+            Assert.IsNull(deniedEvt.LastSeenSeconds);
+
+            Jid groupJid = Jid.Parse("120363001@g.us");
+            aliceWire.SendServerNode(new Node("presence", new Dictionary<string, NodeValue>
+            {
+                ["from"] = groupJid, ["count"] = "5"
+            }));
+            PresenceUpdateEvent grpAvailEvt = await ReadEventAsync<PresenceUpdateEvent>(aliceEvents.Reader);
+            Assert.IsTrue(grpAvailEvt.Available);
+            Assert.AreEqual(5, grpAvailEvt.GroupCount);
+
+            aliceWire.SendServerNode(new Node("presence", new Dictionary<string, NodeValue>
+            {
+                ["from"] = groupJid, ["type"] = "unavailable"
+            }));
+            PresenceUpdateEvent grpUnavailEvt = await ReadEventAsync<PresenceUpdateEvent>(aliceEvents.Reader);
+            Assert.IsFalse(grpUnavailEvt.Available);
+            Assert.AreEqual(0, grpUnavailEvt.GroupCount);
+        }
+        finally
+        {
+            await aliceRouter.DisposeAsync();
+            await bobRouter.DisposeAsync();
+            await aliceWire.DisposeAsync();
+            await bobWire.DisposeAsync();
+            await aliceDb.DisposeAsync();
+            await bobDb.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    public async Task MessageSender_EditAttributes_And_NewsletterAckReceived_MatchCanonical()
+    {
+        var (aliceCreds, bobCreds, aliceDb, bobDb, aliceWire, bobWire, aliceEvents, bobEvents,
+            aliceSender, _, _, _, aliceRouter, bobRouter) = await CreatePairedActorsAsync();
+
+        try
+        {
+            Jid bobJid = bobCreds.Pn!.Value.ToNonAd();
+
+            // 1) Revoking a reaction (empty text) emits edit="7" (sender_revoke)
+            await aliceSender.SendReactionAsync(bobJid, new MessageKey { Id = "MSG-1", RemoteJid = bobJid.ToString(), FromMe = false }, string.Empty);
+            Node rxRevokeWire = await aliceWire.ReadClientNodeAsync();
+            Assert.AreEqual(RichMessageBuilders.EditAttrSenderRevoke, rxRevokeWire.GetAttr("edit"));
+
+            // 2) Undo keep-in-chat (fromMe: true, keep: false) emits edit="7" (sender_revoke)
+            await aliceSender.SendKeepInChatAsync(bobJid, new MessageKey { Id = "MSG-1", RemoteJid = bobJid.ToString(), FromMe = true }, keep: false);
+            Node kicUndoWire = await aliceWire.ReadClientNodeAsync();
+            Assert.AreEqual(RichMessageBuilders.EditAttrSenderRevoke, kicUndoWire.GetAttr("edit"));
+
+            // 3) Event edit emits edit="1" (message_edit)
+            await aliceDb.MsgSecrets.PutMsgSecretsAsync([("EVT-1", new byte[32], 1700001000)]);
+            await aliceSender.SendEventEditAsync(bobJid, new MessageKey { Id = "EVT-1", RemoteJid = bobJid.ToString(), FromMe = true }, "Updated Event", 1700002000, aliceCreds.Pn!.Value.ToNonAdString());
+            Node evtEditWire = await aliceWire.ReadClientNodeAsync();
+            Assert.AreEqual(RichMessageBuilders.EditAttrMessageEdit, evtEditWire.GetAttr("edit"));
+
+            // 4) Newsletter send with awaitServerAck=true propagates AckReceived=true
+            Jid newsletterJid = Jid.Parse("120363000000000001@newsletter");
+            Task<SendMessageResult> nlTask = aliceSender.SendNewsletterMessageAsync(
+                newsletterJid,
+                new Message { Conversation = "Hello channel" },
+                messageId: "NL-1",
+                awaitServerAck: true);
+            Node nlWire = await aliceWire.ReadClientNodeAsync();
+            Assert.AreEqual("NL-1", nlWire.GetAttr("id"));
+            Assert.IsTrue(aliceSender.TryResolveMessageAck(new Node("ack", new Dictionary<string, NodeValue>
+            {
+                ["id"] = "NL-1",
+                ["class"] = "message",
+                ["from"] = newsletterJid
+            })));
+            SendMessageResult nlRes = await nlTask;
+            Assert.IsTrue(nlRes.AckReceived);
         }
         finally
         {

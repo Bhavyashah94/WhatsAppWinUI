@@ -847,4 +847,444 @@ public sealed class MessagingAndRetryOrchestrationTests
         Assert.AreEqual("native_flow_response", nfrEnc.GetAttr("mediatype"));
         Assert.AreEqual("galaxy_message", nfrStanza.GetChild("biz")?.GetAttr("native_flow_name"));
     }
+
+    [TestMethod]
+    public async Task HandleReceiptStanza_CapsGroupReadAtDeliveryAck_AndClearsUnreadOnReadSelf()
+    {
+        await using var db = new SqliteBackend(":memory:");
+        await db.InitializeAsync();
+        DeviceCredentials creds = await db.Device.LoadOrCreateAsync();
+        creds.Pn = Jid.PnDevice("15550100001", 1);
+        creds.Lid = Jid.LidDevice("100000000000001", 1);
+        await db.Device.SaveAsync(creds);
+
+        await db.History.UpsertBatchAsync(new HistorySyncBatch(
+            global::Whatsapp.HistorySync.Types.HistorySyncType.InitialBootstrap,
+            ChunkOrder: 0,
+            Progress: 100,
+            LidMappings: [],
+            Pushnames: [],
+            InlineContacts: [],
+            Conversations:
+            [
+                new ConversationRecord(
+                    "120363000000000001@g.us",
+                    "Synthetic Group",
+                    UnreadCount: 2,
+                    LastMsgTimestamp: 1_700_000_200,
+                    Archived: false,
+                    Messages:
+                    [
+                        new MessageRecord("GRP-OUT-1", "120363000000000001@g.us", "100000000000001@lid", true, 1_700_000_200, MessageType.Text, "let us check", Status: MessageStatus.ServerAck)
+                    ]),
+                new ConversationRecord(
+                    "15550100002@s.whatsapp.net",
+                    "Synthetic DM",
+                    UnreadCount: 0,
+                    LastMsgTimestamp: 1_700_000_100,
+                    Archived: false,
+                    Messages:
+                    [
+                        new MessageRecord("DM-OUT-1", "15550100002@s.whatsapp.net", "100000000000001@lid", true, 1_700_000_100, MessageType.Text, "hi there", Status: MessageStatus.ServerAck)
+                    ])
+            ]));
+
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        var retry = new RetryCoordinator(wire.Socket, db, new PreKeyFetchClient(wire.Iq, db, cache, creds), cache, creds, e => events.Writer.WriteAsync(e));
+        var receiver = new MessageReceiver(wire.Socket, db, cache, creds, retry, e => events.Writer.WriteAsync(e));
+
+        // 1) read-self clears unread count without falsely marking our group message as read by all.
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "GRP-IN-1",
+            ["from"] = Jid.Parse("120363000000000001@g.us"),
+            ["participant"] = Jid.LidDevice("100000000000099", 0),
+            ["type"] = ReceiptStanza.TypeReadSelf,
+            ["t"] = "1700000210"
+        })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+
+        // 1b) Aggregated group receipt (<participants message_id="..."><user type="read-self" t="..."/></participants>)
+        //     must also clear unread count and advance the read active range.
+        await db.History.SaveMessageAsync(new MessageRecord("GRP-IN-2", "120363000000000002@g.us", "100000000000088@lid", false, 1_700_000_300, MessageType.Text, "hi group"), incrementUnread: true);
+        Assert.AreEqual(1u, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "120363000000000002@g.us").UnreadCount);
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node(
+            "receipt",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "GRP-AGG-1",
+                ["from"] = Jid.Parse("120363000000000002@g.us"),
+                ["t"] = "1700000310"
+            },
+            new[]
+            {
+                new Node("participants", new Dictionary<string, NodeValue> { ["message_id"] = "GRP-IN-2" }, new[]
+                {
+                    new Node("user", new Dictionary<string, NodeValue> { ["jid"] = Jid.LidDevice("100000000000001", 0), ["type"] = ReceiptStanza.TypeReadSelf, ["t"] = "1700000320" })
+                })
+            })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+        Assert.AreEqual(0u, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "120363000000000002@g.us").UnreadCount);
+
+        // 1c) Group 'read' receipt where participant is our own account (PN or LID) also clears unread count.
+        await db.History.SaveMessageAsync(new MessageRecord("GRP-IN-3", "120363000000000002@g.us", "100000000000088@lid", false, 1_700_000_330, MessageType.Text, "hi again"), incrementUnread: true);
+        Assert.AreEqual(1u, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "120363000000000002@g.us").UnreadCount);
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "GRP-IN-3",
+            ["from"] = Jid.Parse("120363000000000002@g.us"),
+            ["participant"] = Jid.LidDevice("100000000000001", 0),
+            ["type"] = ReceiptStanza.TypeRead,
+            ["t"] = "1700000340"
+        })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+        Assert.AreEqual(0u, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "120363000000000002@g.us").UnreadCount);
+
+        // 1d) 1:1 'read' receipt where from is our own account and recipient is the peer clears peer's unread count.
+        await db.History.SaveMessageAsync(new MessageRecord("DM-IN-1", "15550100003@s.whatsapp.net", "15550100003@s.whatsapp.net", false, 1_700_000_350, MessageType.Text, "ping"), incrementUnread: true);
+        Assert.AreEqual(1u, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "15550100003@s.whatsapp.net").UnreadCount);
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "DM-IN-1",
+            ["from"] = Jid.LidDevice("100000000000001", 0),
+            ["recipient"] = Jid.PnDevice("15550100003", 0),
+            ["type"] = ReceiptStanza.TypeRead,
+            ["t"] = "1700000360"
+        })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+        Assert.AreEqual(0u, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "15550100003@s.whatsapp.net").UnreadCount);
+
+        // 2) Single participant read receipt in a group caps at DeliveryAck (double grey tick).
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "GRP-OUT-1",
+            ["from"] = Jid.Parse("120363000000000001@g.us"),
+            ["participant"] = Jid.LidDevice("100000000000099", 0),
+            ["type"] = ReceiptStanza.TypeRead,
+            ["t"] = "1700000220"
+        })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+
+        // 3) 1:1 DM read receipt upgrades directly to Read (double blue tick).
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "DM-OUT-1",
+            ["from"] = Jid.PnDevice("15550100002", 0),
+            ["type"] = ReceiptStanza.TypeRead,
+            ["t"] = "1700000230"
+        })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+
+        // 4) Companion 'sender' delivery receipt upgrades group message cleanly to DeliveryAck (double grey tick).
+        await db.History.SaveMessageAsync(new MessageRecord("GRP-OUT-2", "120363000000000001@g.us", "100000000000001@lid", true, 1_700_000_250, MessageType.Text, "follow up", Status: MessageStatus.ServerAck));
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "GRP-OUT-2",
+            ["from"] = Jid.Parse("120363000000000001@g.us"),
+            ["type"] = "sender",
+            ["t"] = "1700000260"
+        })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+
+        IReadOnlyList<ChatSummary> chats = await db.History.GetChatsAsync(limit: 10);
+        ChatSummary grp = chats.Single(c => c.ChatJid == "120363000000000001@g.us");
+        Assert.AreEqual(0u, grp.UnreadCount);
+        Assert.AreEqual(MessageStatus.DeliveryAck, grp.LastMessageStatus);
+
+        ChatSummary dm = chats.Single(c => c.ChatJid == "15550100002@s.whatsapp.net");
+        Assert.AreEqual(MessageStatus.Read, dm.LastMessageStatus);
+
+        // 5) 1:1 'sender' receipt with from=self and recipient=peer updates peer's outbound message to DeliveryAck.
+        await db.History.SaveMessageAsync(new MessageRecord("DM-SENDER-1", "15550100004@s.whatsapp.net", "15550100004@s.whatsapp.net", true, 1_700_000_370, MessageType.Text, "out", Status: MessageStatus.ServerAck));
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "DM-SENDER-1",
+            ["from"] = Jid.LidDevice("100000000000001", 0),
+            ["recipient"] = Jid.PnDevice("15550100004", 0),
+            ["type"] = ReceiptStanza.TypeSender,
+            ["t"] = "1700000375"
+        })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+        Assert.AreEqual(MessageStatus.DeliveryAck, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "15550100004@s.whatsapp.net").LastMessageStatus);
+
+        // 6) aggregated_by_message (<participants message_id="...">) uses message_id (not outer stanza id) and learns participant_pn.
+        await db.History.SaveMessageAsync(new MessageRecord("AGG-MSG-1", "15550100005@s.whatsapp.net", "15550100005@s.whatsapp.net", true, 1_700_000_380, MessageType.Text, "agg", Status: MessageStatus.ServerAck));
+        Assert.IsTrue(await receiver.HandleReceiptStanzaAsync(new Node(
+            "receipt",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "OUTER-STANZA-999",
+                ["from"] = Jid.PnDevice("15550100005", 0),
+                ["t"] = "1700000385"
+            },
+            new[]
+            {
+                new Node("participants", new Dictionary<string, NodeValue> { ["message_id"] = "AGG-MSG-1" }, new[]
+                {
+                    new Node("user", new Dictionary<string, NodeValue>
+                    {
+                        ["jid"] = Jid.LidDevice("100000000000055", 0),
+                        ["participant_pn"] = Jid.PnDevice("15550100005", 0),
+                        ["type"] = ReceiptStanza.TypeRead,
+                        ["t"] = "1700000390"
+                    })
+                })
+            })));
+        _ = await wire.ReadClientNodeAsync(); // ack
+        Assert.AreEqual(MessageStatus.Read, (await db.History.GetChatsAsync()).First(c => c.ChatJid == "15550100005@s.whatsapp.net").LastMessageStatus);
+    }
+
+    [TestMethod]
+    public void ToMessageRecord_UsesTextTypeForInteractiveWithImageHeaderAndSummaryText()
+    {
+        var msg = new Message
+        {
+            InteractiveMessage = new Message.Types.InteractiveMessage
+            {
+                Header = new Message.Types.InteractiveMessage.Types.Header
+                {
+                    HasMediaAttachment = true,
+                    ImageMessage = new Message.Types.ImageMessage { Caption = "Promo banner" }
+                },
+                Body = new Message.Types.InteractiveMessage.Types.Body
+                {
+                    Text = "Limited offer for you"
+                },
+                NativeFlowMessage = new Message.Types.InteractiveMessage.Types.NativeFlowMessage()
+            }
+        };
+
+        MessageRecord rec = MessageReceiver.ToMessageRecord("INT-1", "15550100099@s.whatsapp.net", "15550100099@s.whatsapp.net", fromMe: false, 1_700_000_500, msg);
+        Assert.AreEqual(MessageType.Text, rec.Type);
+        Assert.AreEqual("Limited offer for you", rec.Text);
+    }
+
+    [TestMethod]
+    public async Task HandleRetryReceipt_UnchangedBaseKeyOnRetry3_DeletesSessionAndRefetchesPreKey()
+    {
+        await using var aliceDb = new SqliteBackend(":memory:");
+        await using var bobDb = new SqliteBackend(":memory:");
+        DeviceCredentials aliceCreds = await SetupNodeCredentialsAsync(aliceDb, "15551110000", "100000000000001", 0);
+        DeviceCredentials bobCreds = await SetupNodeCredentialsAsync(bobDb, "15552220000", "100000000000002", 0);
+
+        byte[] bobOtpk1 = PreKeyManager.DecodePreKeyRecord((await bobDb.Signal.GetPreKeyAsync(1))!).KeyPair.PublicKey;
+        byte[] bobOtpk2 = PreKeyManager.DecodePreKeyRecord((await bobDb.Signal.GetPreKeyAsync(2))!).KeyPair.PublicKey;
+
+        SignalSession initialSession = SignalCipher.InitiateSession(
+            new PreKeyBundle(bobCreds.RegistrationId, 0, bobCreds.SignedPreKeyId, bobCreds.SignedPreKey.PublicKey, bobCreds.SignedPreKeySignature, bobCreds.IdentityKey.PublicKey, 1u, bobOtpk1),
+            aliceCreds.IdentityKey,
+            aliceCreds.RegistrationId);
+        byte[] oldBaseKey = (byte[])initialSession.AliceBaseKey!.Clone();
+        await aliceDb.Signal.SaveSessionAsync("15552220000:0@s.whatsapp.net", initialSession);
+
+        var aliceCache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var retry = new RetryCoordinator(wire.Socket, aliceDb, new PreKeyFetchClient(wire.Iq, aliceDb, aliceCache, aliceCreds), aliceCache, aliceCreds, e => events.Writer.WriteAsync(e));
+
+        var msg = new Message { Conversation = "Base key test" };
+        await retry.CacheSentMessageAsync(new CachedSentMessage(
+            "BASEKEY-1",
+            Jid.Pn("15552220000"),
+            "text",
+            null,
+            false,
+            Google.Protobuf.MessageExtensions.ToByteArray(msg),
+            null,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "15552220000@s.whatsapp.net" }));
+
+        // Retry #2 without <keys> saves AliceBaseKey of the current session
+        Node retry2 = new("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "BASEKEY-1",
+            ["from"] = Jid.PnDevice("15552220000", 0),
+            ["type"] = "retry",
+            ["t"] = "1700002000"
+        }, new Node[]
+        {
+            new("retry", new Dictionary<string, NodeValue> { ["v"] = "1", ["count"] = "2", ["id"] = "BASEKEY-1", ["t"] = "1700002000" }),
+            new("registration", StanzaBuilder.EncodeUInt32BigEndian(bobCreds.RegistrationId))
+        });
+        Assert.IsTrue(await retry.HandleRetryReceiptAsync(RetryAndMediaRetryStanzas.ParseIncomingReceipt(retry2)!));
+        _ = await wire.ReadClientNodeAsync(); // resend #2
+
+        // Retry #3 without <keys>: server responds to prekey IQ with fresh bundle (key id 2)
+        Task<bool> retry3Task = retry.HandleRetryReceiptAsync(RetryAndMediaRetryStanzas.ParseIncomingReceipt(new Node("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "BASEKEY-1",
+            ["from"] = Jid.PnDevice("15552220000", 0),
+            ["type"] = "retry",
+            ["t"] = "1700002005"
+        }, new Node[]
+        {
+            new("retry", new Dictionary<string, NodeValue> { ["v"] = "1", ["count"] = "3", ["id"] = "BASEKEY-1", ["t"] = "1700002005" }),
+            new("registration", StanzaBuilder.EncodeUInt32BigEndian(bobCreds.RegistrationId))
+        }))!);
+
+        Node preKeyIq = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("iq", preKeyIq.Tag);
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue>
+        {
+            ["id"] = preKeyIq.GetAttr("id")!,
+            ["type"] = "result",
+            ["from"] = "s.whatsapp.net"
+        }, new[]
+        {
+            new Node("list", new[]
+            {
+                new Node("user", new Dictionary<string, NodeValue> { ["jid"] = "15552220000:0@s.whatsapp.net" }, new Node[]
+                {
+                    new("registration", StanzaBuilder.EncodeUInt32BigEndian(bobCreds.RegistrationId)),
+                    new("type", new[] { PreKeyIq.DjbKeyType }),
+                    new("identity", bobCreds.IdentityKey.PublicKey),
+                    new("skey", new Node[]
+                    {
+                        new("id", StanzaBuilder.EncodeKeyId24(bobCreds.SignedPreKeyId)),
+                        new("value", bobCreds.SignedPreKey.PublicKey),
+                        new("signature", bobCreds.SignedPreKeySignature)
+                    }),
+                    new("key", new Node[]
+                    {
+                        new("id", StanzaBuilder.EncodeKeyId24(2)),
+                        new("value", bobOtpk2)
+                    })
+                })
+            })
+        }));
+
+        Assert.IsTrue(await retry3Task);
+        Node resend3 = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("pkmsg", resend3.GetChild("enc")?.GetAttr("type"));
+
+        SignalSession? refreshed = await aliceDb.Signal.GetSessionAsync("15552220000:0@s.whatsapp.net");
+        Assert.IsNotNull(refreshed);
+        Assert.IsFalse(oldBaseKey.AsSpan().SequenceEqual(refreshed.AliceBaseKey));
+    }
+
+    [TestMethod]
+    public async Task HandleRetryReceipt_StatusBroadcast_IncludesSenderKeyDistributionMessage()
+    {
+        await using var aliceDb = new SqliteBackend(":memory:");
+        await using var bobDb = new SqliteBackend(":memory:");
+        DeviceCredentials aliceCreds = await SetupNodeCredentialsAsync(aliceDb, "15551110000", "100000000000001", 0);
+        DeviceCredentials bobCreds = await SetupNodeCredentialsAsync(bobDb, "15552220000", "100000000000002", 0);
+
+        byte[] bobOtpk = PreKeyManager.DecodePreKeyRecord((await bobDb.Signal.GetPreKeyAsync(1))!).KeyPair.PublicKey;
+        await aliceDb.Signal.SaveSessionAsync("100000000000002:0@lid", SignalCipher.InitiateSession(
+            new PreKeyBundle(bobCreds.RegistrationId, 0, bobCreds.SignedPreKeyId, bobCreds.SignedPreKey.PublicKey, bobCreds.SignedPreKeySignature, bobCreds.IdentityKey.PublicKey, 1u, bobOtpk),
+            aliceCreds.IdentityKey,
+            aliceCreds.RegistrationId));
+
+        var senderRecord = new SenderKeyRecord();
+        SenderKeyCipher.CreateDistribution(senderRecord);
+        string ownLidAddr = aliceCreds.Lid!.Value.ToProtocolAddress();
+        await aliceDb.Signal.SaveSenderKeyAsync("status@broadcast", ownLidAddr, SignalStateCodec.SerializeSenderKeyRecord(senderRecord));
+
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        var retry = new RetryCoordinator(wire.Socket, aliceDb, new PreKeyFetchClient(wire.Iq, aliceDb, cache, aliceCreds), cache, aliceCreds, e => events.Writer.WriteAsync(e));
+
+        var statusMsg = new Message { Conversation = "My status update" };
+        await retry.CacheSentMessageAsync(new CachedSentMessage(
+            "STATUS-RETRY-1",
+            StatusStanzas.StatusBroadcastJid,
+            "text",
+            null,
+            false,
+            Google.Protobuf.MessageExtensions.ToByteArray(statusMsg),
+            "lid",
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "100000000000002@lid" }));
+
+        Node retryStanza = new("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "STATUS-RETRY-1",
+            ["from"] = StatusStanzas.StatusBroadcastJid,
+            ["participant"] = Jid.LidDevice("100000000000002", 0),
+            ["type"] = "retry",
+            ["t"] = "1700002100"
+        }, new Node[]
+        {
+            new("retry", new Dictionary<string, NodeValue> { ["v"] = "1", ["count"] = "1", ["id"] = "STATUS-RETRY-1", ["t"] = "1700002100" }),
+            new("registration", StanzaBuilder.EncodeUInt32BigEndian(bobCreds.RegistrationId))
+        });
+
+        Assert.IsTrue(await retry.HandleRetryReceiptAsync(RetryAndMediaRetryStanzas.ParseIncomingReceipt(retryStanza)!));
+        Node resend = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("status@broadcast", resend.GetAttr("to"));
+        Assert.AreEqual("100000000000002@lid", resend.GetAttr("participant"));
+
+        byte[] pkBytes = ((NodeContent.BytesContent)resend.GetChild("enc")!.Content!).Bytes;
+        KeyPair otpk = PreKeyManager.DecodePreKeyRecord((await bobDb.Signal.GetPreKeyAsync(1))!).KeyPair;
+        (byte[] plain, _) = SignalCipher.DecryptPreKey(WhatsApp.Protocol.Signal.PreKeySignalMessage.Parse(pkBytes), bobCreds.IdentityKey, bobCreds.SignedPreKey, otpk);
+        Message got = MessageFraming.DecodeAndUnpadMessage(plain);
+        Assert.AreEqual("My status update", got.Conversation);
+        Assert.IsNotNull(got.SenderKeyDistributionMessage);
+        Assert.AreEqual("status@broadcast", got.SenderKeyDistributionMessage.GroupId);
+    }
+
+    [TestMethod]
+    public async Task HandleRetryReceipt_PnAddressedGroup_FindsPnSenderKeyAndIncludesSkdm()
+    {
+        await using var aliceDb = new SqliteBackend(":memory:");
+        await using var bobDb = new SqliteBackend(":memory:");
+        DeviceCredentials aliceCreds = await SetupNodeCredentialsAsync(aliceDb, "15551110000", "100000000000001", 0);
+        DeviceCredentials bobCreds = await SetupNodeCredentialsAsync(bobDb, "15552220000", "100000000000002", 0);
+
+        byte[] bobOtpk = PreKeyManager.DecodePreKeyRecord((await bobDb.Signal.GetPreKeyAsync(1))!).KeyPair.PublicKey;
+        await aliceDb.Signal.SaveSessionAsync("15552220000:0@s.whatsapp.net", SignalCipher.InitiateSession(
+            new PreKeyBundle(bobCreds.RegistrationId, 0, bobCreds.SignedPreKeyId, bobCreds.SignedPreKey.PublicKey, bobCreds.SignedPreKeySignature, bobCreds.IdentityKey.PublicKey, 1u, bobOtpk),
+            aliceCreds.IdentityKey,
+            aliceCreds.RegistrationId));
+
+        Jid groupJid = Jid.Parse("120363000000000077@g.us");
+        var senderRecord = new SenderKeyRecord();
+        SenderKeyCipher.CreateDistribution(senderRecord);
+        string ownPnAddr = aliceCreds.Pn!.Value.ToProtocolAddress();
+        await aliceDb.Signal.SaveSenderKeyAsync(groupJid.ToNonAdString(), ownPnAddr, SignalStateCodec.SerializeSenderKeyRecord(senderRecord));
+
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        var retry = new RetryCoordinator(wire.Socket, aliceDb, new PreKeyFetchClient(wire.Iq, aliceDb, cache, aliceCreds), cache, aliceCreds, e => events.Writer.WriteAsync(e));
+
+        var grpMsg = new Message { Conversation = "PN group hello" };
+        await retry.CacheSentMessageAsync(new CachedSentMessage(
+            "GRP-PN-RETRY-1",
+            groupJid,
+            "text",
+            null,
+            false,
+            Google.Protobuf.MessageExtensions.ToByteArray(grpMsg),
+            "pn",
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "15552220000@s.whatsapp.net" }));
+
+        Node retryStanza = new("receipt", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "GRP-PN-RETRY-1",
+            ["from"] = groupJid,
+            ["participant"] = Jid.PnDevice("15552220000", 0),
+            ["type"] = "retry",
+            ["t"] = "1700002200"
+        }, new Node[]
+        {
+            new("retry", new Dictionary<string, NodeValue> { ["v"] = "1", ["count"] = "1", ["id"] = "GRP-PN-RETRY-1", ["t"] = "1700002200" }),
+            new("registration", StanzaBuilder.EncodeUInt32BigEndian(bobCreds.RegistrationId))
+        });
+
+        Assert.IsTrue(await retry.HandleRetryReceiptAsync(RetryAndMediaRetryStanzas.ParseIncomingReceipt(retryStanza)!));
+        Node resend = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("pn", resend.GetAttr("addressing_mode"));
+
+        byte[] pkBytes = ((NodeContent.BytesContent)resend.GetChild("enc")!.Content!).Bytes;
+        KeyPair otpk = PreKeyManager.DecodePreKeyRecord((await bobDb.Signal.GetPreKeyAsync(1))!).KeyPair;
+        (byte[] plain, _) = SignalCipher.DecryptPreKey(WhatsApp.Protocol.Signal.PreKeySignalMessage.Parse(pkBytes), bobCreds.IdentityKey, bobCreds.SignedPreKey, otpk);
+        Message got = MessageFraming.DecodeAndUnpadMessage(plain);
+        Assert.AreEqual("PN group hello", got.Conversation);
+        Assert.IsNotNull(got.SenderKeyDistributionMessage);
+        Assert.AreEqual("120363000000000077@g.us", got.SenderKeyDistributionMessage.GroupId);
+    }
 }

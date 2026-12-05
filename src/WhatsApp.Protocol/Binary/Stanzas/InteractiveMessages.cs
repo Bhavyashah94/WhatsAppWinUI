@@ -183,20 +183,72 @@ public static class InteractiveMessageParser
 
         if (m.ButtonsMessage is { } bm)
         {
-            var buttons = bm.Buttons.Select((b, idx) => new InteractiveButton(
-                Id: b.HasButtonId ? b.ButtonId : null,
-                DisplayText: b.ButtonText?.HasDisplayText == true ? b.ButtonText.DisplayText : (b.HasButtonId ? b.ButtonId : $"Button {idx + 1}"),
-                Kind: b.HasType ? b.Type.ToString().ToLowerInvariant() : "response",
-                NativeFlowName: b.NativeFlowInfo?.HasName == true ? b.NativeFlowInfo.Name : null,
-                NativeFlowParamsJson: b.NativeFlowInfo?.HasParamsJson == true ? b.NativeFlowInfo.ParamsJson : null,
-                Index: (uint)idx)).ToArray();
+            InteractiveSection[]? bmSections = null;
+            InteractiveOrderInfo? bmOrder = null;
+            InteractiveFlowInfo? bmFlow = null;
+            InteractiveBookingInfo? bmBooking = null;
+            InteractivePaymentReminderInfo? bmPaymentReminder = null;
+            InteractiveAddressInfo? bmAddress = null;
+            InteractiveCatalogInfo? bmCatalog = null;
+            string? bmButtonText = null;
+            string? bmNativeFlowName = null;
+
+            var buttons = bm.Buttons.Select((b, idx) =>
+            {
+                string? bName = b.NativeFlowInfo?.HasName == true ? b.NativeFlowInfo.Name : null;
+                string? bParams = b.NativeFlowInfo?.HasParamsJson == true ? b.NativeFlowInfo.ParamsJson : null;
+                NativeFlowParsedParams? parsed = b.NativeFlowInfo is not null ? ExtractNativeFlowParams(bName, bParams) : null;
+                if (parsed is not null)
+                {
+                    if (parsed.Sections is { Length: > 0 })
+                    {
+                        bmSections = parsed.Sections;
+                        bmButtonText ??= parsed.DisplayText;
+                    }
+                    bmOrder ??= parsed.Order;
+                    bmFlow ??= parsed.Flow;
+                    bmBooking ??= parsed.Booking;
+                    bmPaymentReminder ??= parsed.PaymentReminder;
+                    bmAddress ??= parsed.Address;
+                    bmCatalog ??= parsed.Catalog;
+                    bmNativeFlowName ??= bName;
+                }
+
+                string displayText = b.ButtonText?.HasDisplayText == true
+                    ? b.ButtonText.DisplayText
+                    : parsed?.DisplayText ?? (b.HasButtonId ? b.ButtonId : bName ?? $"Button {idx + 1}");
+                string kind = b.HasType
+                    ? b.Type.ToString().ToLowerInvariant()
+                    : (bName is not null ? MapNativeFlowButtonKind(bName) : "response");
+
+                return new InteractiveButton(
+                    Id: b.HasButtonId ? b.ButtonId : parsed?.Id ?? bName,
+                    DisplayText: displayText,
+                    Kind: kind,
+                    Url: parsed?.Url,
+                    PhoneNumber: parsed?.Phone,
+                    NativeFlowName: bName,
+                    NativeFlowParamsJson: bParams,
+                    Index: (uint)idx,
+                    CopyCode: parsed?.CopyCode,
+                    Flow: parsed?.Flow);
+            }).ToArray();
 
             return new InteractiveMessageContent(
                 Kind: "buttons",
                 Title: bm.HasText ? bm.Text : null,
                 Body: bm.HasContentText ? bm.ContentText : null,
                 Footer: bm.HasFooterText ? bm.FooterText : null,
-                Buttons: buttons);
+                ButtonText: bmButtonText,
+                NativeFlowName: bmNativeFlowName,
+                Sections: bmSections,
+                Buttons: buttons,
+                Order: bmOrder,
+                Flow: bmFlow,
+                Booking: bmBooking,
+                PaymentReminder: bmPaymentReminder,
+                Address: bmAddress,
+                Catalog: bmCatalog);
         }
 
         if (m.ButtonsResponseMessage is { } br)
@@ -415,19 +467,9 @@ public static class InteractiveMessageParser
         }
         Message m = MessageStanzas.UnwrapClassificationMessage(root);
 
-        if (m.InteractiveMessage?.Header is { } imHdr)
+        if (m.InteractiveMessage is { } im && ExtractInteractiveMediaHeader(im) is { } imMedia)
         {
-            if (ExtractHeaderMedia(imHdr) is { } hdrMedia) return hdrMedia;
-        }
-        if (m.InteractiveMessage?.CarouselMessage?.Cards is { Count: > 0 } cards)
-        {
-            foreach (Message.Types.InteractiveMessage card in cards)
-            {
-                if (card.Header is { } cHdr && ExtractHeaderMedia(cHdr) is { } cardMedia)
-                {
-                    return cardMedia;
-                }
-            }
+            return imMedia;
         }
 
         if (m.ButtonsMessage is { } bm)
@@ -451,12 +493,31 @@ public static class InteractiveMessageParser
                 if (four.ImageMessage is { } img) return new Message { ImageMessage = img };
                 if (four.VideoMessage is { } vid) return new Message { VideoMessage = vid };
             }
-            if (tm.InteractiveMessageTemplate?.Header is { } itHdr && ExtractHeaderMedia(itHdr) is { } tmMedia)
+            if (tm.InteractiveMessageTemplate is { } itm && ExtractInteractiveMediaHeader(itm) is { } tmMedia)
             {
                 return tmMedia;
             }
         }
 
+        return null;
+    }
+
+    private static Message? ExtractInteractiveMediaHeader(Message.Types.InteractiveMessage im)
+    {
+        if (im.Header is { } hdr && ExtractHeaderMedia(hdr) is { } hdrMedia)
+        {
+            return hdrMedia;
+        }
+        if (im.CarouselMessage?.Cards is { Count: > 0 } cards)
+        {
+            foreach (Message.Types.InteractiveMessage card in cards)
+            {
+                if (card.Header is { } cHdr && ExtractHeaderMedia(cHdr) is { } cardMedia)
+                {
+                    return cardMedia;
+                }
+            }
+        }
         return null;
     }
 
@@ -588,6 +649,9 @@ public static class InteractiveMessageParser
         "booking_confirmation" or "booking_status" => "booking_confirmation",
         "payment_reminder" => "payment_reminder",
         "cta_catalog" or "catalog_message" => "catalog",
+        "cta_app" => "cta_app",
+        "single_select" => "single_select",
+        "payment_info" => "payment_info",
         "review_and_pay" or "review_order" or "order_status" => "order",
         _ => "native_flow"
     };
@@ -715,7 +779,7 @@ public static class InteractiveMessageParser
                 "review_order" or "order_status" => "Order status",
                 "send_location" => "Send location",
                 "address_message" => "Provide address",
-                "call_permission_request" => "Respond to call request",
+                "call_permission_request" => "Allow calls",
                 "cta_catalog" or "catalog_message" => "View catalog",
                 _ => null
             };
@@ -897,7 +961,8 @@ public static class InteractiveMessageParser
             {
                 catalog = new InteractiveCatalogInfo(
                     BusinessPhoneNumber: TryGetStringProp(root, "business_phone_number"),
-                    ThumbnailProductRetailerId: TryGetStringProp(root, "thumbnail_product_retailer_id"));
+                    ThumbnailProductRetailerId: TryGetStringProp(root, "thumbnail_product_retailer_id")
+                        ?? TryGetStringProp(root, "catalog_product_id"));
                 display ??= "View catalog";
             }
 
@@ -925,9 +990,26 @@ public static class InteractiveMessageParser
         {
             return null;
         }
-        long val = amtEl.TryGetProperty("value", out var ve) && ve.TryGetInt64(out long v) ? v : 0;
+        if (!amtEl.TryGetProperty("value", out JsonElement ve))
+        {
+            return null;
+        }
+        decimal val;
+        if (ve.ValueKind == JsonValueKind.Number && ve.TryGetDecimal(out decimal numVal))
+        {
+            val = numVal;
+        }
+        else if (ve.ValueKind == JsonValueKind.String
+            && decimal.TryParse(ve.GetString(), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out decimal strVal))
+        {
+            val = strVal;
+        }
+        else
+        {
+            return null;
+        }
         int offset = amtEl.TryGetProperty("offset", out var oe) && oe.TryGetInt32(out int o) && o > 0 ? o : 100;
-        return val > 0 ? (decimal)val / offset : null;
+        return val / offset;
     }
 
     private static string? TryGetStringProp(JsonElement root, string prop) =>

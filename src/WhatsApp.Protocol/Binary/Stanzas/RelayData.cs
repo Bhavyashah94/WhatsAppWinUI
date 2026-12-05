@@ -225,8 +225,7 @@ public static class RelayParser
             uint? normalToken = uint.TryParse(te2.GetAttr("token_id"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint nt) ? nt : null;
             uint? xpopToken = uint.TryParse(te2.GetAttr("xtoken_id"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint xt) ? xt : null;
             uint authTokenId = uint.TryParse(te2.GetAttr("auth_token_id"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint at) ? at : 0;
-            bool isFna = string.Equals(te2.GetAttr("fna"), "1", StringComparison.Ordinal)
-                || string.Equals(te2.GetAttr("fna"), "true", StringComparison.OrdinalIgnoreCase);
+            bool isFna = IsTruthyAttr(te2.GetAttr("is_fna")) || IsTruthyAttr(te2.GetAttr("fna"));
             byte proto = byte.TryParse(te2.GetAttr("protocol"), NumberStyles.Integer, CultureInfo.InvariantCulture, out byte pr) ? pr : (byte)0;
             uint? c2rRtt = uint.TryParse(te2.GetAttr("c2r_rtt"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint cr) ? cr : null;
             uint? xrtt = uint.TryParse(te2.GetAttr("xrtt"), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint xr) ? xr : null;
@@ -267,6 +266,7 @@ public static class RelayParser
                     {
                         Endpoint = existing.Endpoint with
                         {
+                            IsFna = existing.Endpoint.IsFna || isFna,
                             Ipv4Te2Bytes = ipv4Raw ?? existing.Endpoint.Ipv4Te2Bytes,
                             Addresses = addrs,
                             C2rRttMs = c2rRtt ?? existing.Endpoint.C2rRttMs
@@ -342,6 +342,10 @@ public static class RelayParser
         }
         return tokens;
     }
+
+    private static bool IsTruthyAttr(string? value) =>
+        string.Equals(value, "1", StringComparison.Ordinal)
+        || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 
     private static byte[]? GetChildBytes(Node parent, string tag) =>
         parent.GetChild(tag) is { } child ? GetNodeBytes(child) : null;

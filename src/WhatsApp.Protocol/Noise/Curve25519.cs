@@ -20,11 +20,18 @@ public static class Curve25519
         var priv = ((X25519PrivateKeyParameters)keyPair.Private).GetEncoded();
         var pub = ((X25519PublicKeyParameters)keyPair.Public).GetEncoded();
 
+        // Clamp private key scalar per Curve25519 / WAWebCryptoCurve25519.keyPair
+        priv[0] &= 248;
+        priv[31] = (byte)((priv[31] & 127) | 64);
+
         return new KeyPair(priv, pub);
     }
 
     public static byte[] CalculateSharedSecret(byte[] privateKey, byte[] remotePublicKey)
     {
+        ArgumentNullException.ThrowIfNull(privateKey);
+        ArgumentNullException.ThrowIfNull(remotePublicKey);
+
         if (privateKey.Length != 32)
         {
             throw new ArgumentException("Private key must be 32 bytes", nameof(privateKey));

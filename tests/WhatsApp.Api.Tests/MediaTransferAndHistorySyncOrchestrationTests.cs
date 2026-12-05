@@ -1,12 +1,14 @@
 using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
 using Google.Protobuf;
 using Whatsapp;
 using WhatsApp.Protocol.Abstractions;
 using WhatsApp.Protocol.Binary;
+using WhatsApp.Protocol.Binary.Stanzas;
 using WhatsApp.Protocol.Crypto;
 using WhatsApp.Protocol.HistorySync;
 using WhatsApp.Protocol.Noise;
@@ -335,5 +337,744 @@ public sealed class MediaTransferAndHistorySyncOrchestrationTests
         Assert.AreEqual("/v/t62.7118-24/uploaded-1.enc", ok.DirectPath);
         Assert.IsFalse(http2.Requests.Any(r => r.Url.Host == "h-skipped-stale.cdn.whatsapp.net"));
         Assert.IsTrue(http2.Requests.Any(r => r.Url.Host == "h-fresh.cdn.whatsapp.net"));
+    }
+
+    [TestMethod]
+    public async Task MediaTransferClient_Resume415Fallback_507Throttle_And_DownloadErrorSemanticsAsync()
+    {
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+
+        // 1) Resumed upload uses exclusive byteend == encTotalLen and falls back to offset 0 on 415.
+        var resumeHttp = new Resume415HttpClient();
+        var mediaClient = new MediaTransferClient(wire.Iq, resumeHttp);
+        byte[] bigPayload = new byte[MediaTransferClient.ResumableMinBytes + 512];
+        new Random(42).NextBytes(bigPayload);
+        int expectedEncLen = ((bigPayload.Length / 16) + 1) * 16 + 10; // PKCS7 block + 10-byte HMAC trailer
+
+        Task<UploadedMediaResult> resumeTask = mediaClient.UploadAsync(bigPayload, WaMediaType.Document);
+        Node mcReq = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mcReq.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "AUTH_R", ["ttl"] = "3600" }, new Node[]
+            {
+                new("host", new Dictionary<string, NodeValue> { ["hostname"] = "cdn-r.whatsapp.net", ["type"] = "primary" })
+            })
+        }));
+
+        UploadedMediaResult resumed = await resumeTask;
+        Assert.AreEqual(0, resumed.UploadedFromOffset);
+        Assert.IsTrue(resumeHttp.PostUrls.Any(u => u.Query.Contains($"bytestart=500000&byteend={expectedEncLen}", StringComparison.Ordinal)));
+        Assert.IsTrue(resumeHttp.PostUrls.Any(u => !u.Query.Contains("resume=1", StringComparison.Ordinal) && !u.Query.Contains("bytestart=", StringComparison.Ordinal)));
+
+        // 2) 507 InsufficientStorage on upload fails fast without trying fallback host.
+        var http507 = new MockMmsHttpClient();
+        http507.HostStatusOverrides["h507.cdn.whatsapp.net"] = HttpStatusCode.InsufficientStorage;
+        var client507 = new MediaTransferClient(wire.Iq, http507);
+        Task<UploadedMediaResult> up507 = client507.UploadAsync(new byte[] { 1, 2, 3 }, WaMediaType.Document);
+        Node mc507 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mc507.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "AUTH_507", ["ttl"] = "3600" }, new Node[]
+            {
+                new("host", new Dictionary<string, NodeValue> { ["hostname"] = "h507.cdn.whatsapp.net", ["type"] = "primary", ["fallback_hostname"] = "h507-never.cdn.whatsapp.net" })
+            })
+        }));
+        await Assert.ThrowsExceptionAsync<IOException>(() => up507);
+        Assert.IsFalse(http507.Requests.Any(r => r.Url.Host == "h507-never.cdn.whatsapp.net"));
+
+        // 3) Download 404 fails fast without hitting fallback host or refreshing media_conn.
+        var http404 = new MockMmsHttpClient();
+        var client404 = new MediaTransferClient(wire.Iq, http404);
+        Task<byte[]> dl404 = client404.DownloadAsync("/v/missing.enc", WaMediaType.Document);
+        Node mc404 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mc404.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "AUTH_404", ["ttl"] = "3600" }, new Node[]
+            {
+                new("host", new Dictionary<string, NodeValue> { ["hostname"] = "dl-404.cdn.whatsapp.net", ["type"] = "primary", ["fallback_hostname"] = "dl-never.cdn.whatsapp.net" })
+            })
+        }));
+        await Assert.ThrowsExceptionAsync<IOException>(() => dl404);
+        Assert.IsFalse(http404.Requests.Any(r => r.Url.Host == "dl-never.cdn.whatsapp.net"));
+        Assert.AreEqual(1, http404.Requests.Count);
+    }
+
+    private sealed class Resume415HttpClient : IHttpClient
+    {
+        public List<Uri> PostUrls { get; } = new();
+
+        public Task<byte[]> GetBytesAsync(Uri url, long maxBytes = 64 * 1024 * 1024, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task<byte[]> PostBytesAsync(Uri url, ReadOnlyMemory<byte> body, string contentType = "application/octet-stream", CancellationToken ct = default)
+        {
+            PostUrls.Add(url);
+            if (url.Query.Contains("resume=1", StringComparison.Ordinal))
+            {
+                return Task.FromResult(Encoding.UTF8.GetBytes("{\"resume\":500000}"));
+            }
+            if (url.Query.Contains("bytestart=", StringComparison.Ordinal))
+            {
+                throw new HttpRequestException("415 Unsupported Media Type", null, HttpStatusCode.UnsupportedMediaType);
+            }
+            return Task.FromResult(Encoding.UTF8.GetBytes("{\"url\":\"https://cdn-r.whatsapp.net/v/ok.enc\",\"direct_path\":\"/v/ok.enc\",\"handle\":\"h-ok\"}"));
+        }
+    }
+
+    [TestMethod]
+    public async Task HistorySyncNotification_CdnFailureAfterAck_IsDurablyQueuedAndDrainedOnReconnect()
+    {
+        await using var primaryDb = new SqliteBackend(":memory:");
+        DeviceCredentials primaryCreds = await primaryDb.Device.LoadOrCreateAsync();
+        primaryCreds.Pn = Jid.PnDevice("15551110000", 0);
+        primaryCreds.Lid = Jid.LidDevice("100000000000001", 0);
+        await primaryDb.Device.SaveAsync(primaryCreds);
+
+        await using var companionDb = new SqliteBackend(":memory:");
+        DeviceCredentials compCreds = await companionDb.Device.LoadOrCreateAsync();
+        compCreds.Pn = Jid.PnDevice("15551110000", 1);
+        compCreds.Lid = Jid.LidDevice("100000000000001", 1);
+        await companionDb.Device.SaveAsync(compCreds);
+
+        var spkRecord = PreKeyManager.EncodeSignedPreKeyRecord(
+            compCreds.SignedPreKeyId,
+            compCreds.SignedPreKey,
+            compCreds.SignedPreKeySignature,
+            1700000000);
+        await companionDb.Signal.SaveSignedPreKeyAsync(new SignedPreKeyEntry(
+            compCreds.SignedPreKeyId,
+            spkRecord,
+            compCreds.SignedPreKeySignature,
+            1700000000));
+        var otpk = PreKeyManager.GeneratePreKeys(1, 1)[0];
+        await companionDb.Signal.SavePreKeysAsync([(otpk.Id, otpk.RecordBytes)]);
+
+        var bundle = new PreKeyBundle(
+            compCreds.RegistrationId,
+            1,
+            compCreds.SignedPreKeyId,
+            compCreds.SignedPreKey.PublicKey,
+            compCreds.SignedPreKeySignature,
+            compCreds.IdentityKey.PublicKey,
+            otpk.Id,
+            otpk.KeyPair.PublicKey);
+        SignalSession senderSession = SignalCipher.InitiateSession(bundle, primaryCreds.IdentityKey, primaryCreds.RegistrationId);
+
+        // Build encrypted CDN history sync chunk that initially fails on CDN download.
+        var hsProto = new HistorySync
+        {
+            SyncType = HistorySync.Types.HistorySyncType.Recent,
+            Progress = 100
+        };
+        var conv = new Conversation { Id = "15553330000@s.whatsapp.net", Name = "Charlie" };
+        conv.Messages.Add(new HistorySyncMsg
+        {
+            Message = new WebMessageInfo
+            {
+                Key = new MessageKey { Id = "HIST-RETRY-1", RemoteJid = "15553330000@s.whatsapp.net", FromMe = false },
+                MessageTimestamp = 1700000200,
+                Message = new Message { Conversation = "Recovered after drop" }
+            }
+        });
+        hsProto.Conversations.Add(conv);
+
+        MediaUploadEncryptionResult encHist = MediaCipher.EncryptForUpload(CompressZlib(hsProto.ToByteArray()), WaMediaType.History);
+
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var http = new MockMmsHttpClient();
+        http.StoredBlobs["/v/hist-retry-1.enc"] = encHist.DataToUpload;
+        http.FailingHosts.Add("hist-retry-cdn.whatsapp.net");
+
+        var mediaClient = new MediaTransferClient(wire.Iq, http);
+        var historySync = new HistorySyncCoordinator(companionDb, cache, mediaClient, e => events.Writer.WriteAsync(e));
+        var retry = new RetryCoordinator(wire.Socket, companionDb, new PreKeyFetchClient(wire.Iq, companionDb, cache, compCreds), cache, compCreds, e => events.Writer.WriteAsync(e));
+        var receiver = new MessageReceiver(wire.Socket, companionDb, cache, compCreds, retry, e => events.Writer.WriteAsync(e), historySync: historySync);
+
+        var msg = new Message
+        {
+            ProtocolMessage = new Message.Types.ProtocolMessage
+            {
+                Type = Message.Types.ProtocolMessage.Types.Type.HistorySyncNotification,
+                HistorySyncNotification = new Message.Types.HistorySyncNotification
+                {
+                    SyncType = Message.Types.HistorySyncType.Recent,
+                    DirectPath = "/v/hist-retry-1.enc",
+                    MediaKey = ByteString.CopyFrom(encHist.MediaKey32),
+                    FileSha256 = ByteString.CopyFrom(encHist.FileSha256),
+                    FileEncSha256 = ByteString.CopyFrom(encHist.FileEncSha256)
+                }
+            }
+        };
+
+        SignalEncryptedPayload encrypted = SignalCipher.Encrypt(
+            senderSession,
+            MessageFraming.EncodeAndPadMessage(msg),
+            primaryCreds.IdentityKey,
+            primaryCreds.RegistrationId);
+
+        var incomingStanza = new Node(
+            "message",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "HS-STZ-1",
+                ["from"] = primaryCreds.Lid!.Value,
+                ["to"] = compCreds.Lid!.Value,
+                ["type"] = "text",
+                ["t"] = "1700000201"
+            },
+            new Node[]
+            {
+                new("enc", new Dictionary<string, NodeValue> { ["v"] = "2", ["type"] = encrypted.Type == SignalCiphertextType.PreKeyMessage ? "pkmsg" : "msg" }, encrypted.Bytes)
+            });
+
+        Task handleTask = receiver.HandleMessageStanzaAsync(incomingStanza);
+
+        Node receipt = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("receipt", receipt.Tag);
+        Assert.AreEqual("HS-STZ-1", receipt.GetAttr("id"));
+        Assert.AreEqual(ReceiptStanza.TypeHistSync, receipt.GetAttr("type"));
+
+        Node mcReq1 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mcReq1.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "HIST_RETRY_AUTH", ["ttl"] = "3600" }, new Node[]
+            {
+                new("host", new Dictionary<string, NodeValue> { ["hostname"] = "hist-retry-cdn.whatsapp.net", ["type"] = "primary" })
+            })
+        }));
+
+        // MediaTransferClient performs a forceRefresh media_conn retry when all CDN hosts fail.
+        Node mcReq2 = await wire.ReadClientNodeAsync();
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mcReq2.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "HIST_RETRY_AUTH", ["ttl"] = "3600" }, new Node[]
+            {
+                new("host", new Dictionary<string, NodeValue> { ["hostname"] = "hist-retry-cdn.whatsapp.net", ["type"] = "primary" })
+            })
+        }));
+
+        await handleTask;
+
+        WhatsAppEvent notifEvt = await events.Reader.ReadAsync();
+        Assert.IsInstanceOfType<HistorySyncNotificationReceivedEvent>(notifEvt);
+        Assert.AreEqual(HistorySync.Types.HistorySyncType.Recent, ((HistorySyncNotificationReceivedEvent)notifEvt).SyncType);
+
+        WhatsAppEvent failureEvt = await events.Reader.ReadAsync();
+        Assert.IsInstanceOfType<DecryptionFailureEvent>(failureEvt);
+        Assert.AreEqual("HistorySyncDownloadError", ((DecryptionFailureEvent)failureEvt).Reason);
+
+        var pendingAfterFailure = await companionDb.History.GetPendingHistorySyncsAsync();
+        Assert.AreEqual(1, pendingAfterFailure.Count);
+        Assert.AreEqual("HS-STZ-1", pendingAfterFailure[0].Id);
+
+        // Simulate reconnect where CDN host becomes reachable again and DrainPendingAsync runs.
+        http.FailingHosts.Remove("hist-retry-cdn.whatsapp.net");
+        int recovered = await historySync.DrainPendingAsync();
+        Assert.AreEqual(1, recovered);
+        Assert.AreEqual(0, (await companionDb.History.GetPendingHistorySyncsAsync()).Count);
+
+        IReadOnlyList<MessageRecord> recoveredMsgs = await companionDb.History.GetMessagesAsync("15553330000@s.whatsapp.net", null, 10);
+        Assert.AreEqual(1, recoveredMsgs.Count);
+        Assert.AreEqual("HIST-RETRY-1", recoveredMsgs[0].Id);
+        Assert.AreEqual("Recovered after drop", recoveredMsgs[0].Text);
+    }
+
+    [TestMethod]
+    public async Task HistorySyncNotification_ExpiredCdn404_SendsPeerServerErrorReceipt_MarksReuploadPending_AndRecoversOnOriginalMessageIdReupload()
+    {
+        await using var primaryDb = new SqliteBackend(":memory:");
+        DeviceCredentials primaryCreds = await primaryDb.Device.LoadOrCreateAsync();
+        primaryCreds.Pn = Jid.PnDevice("15551110000", 0);
+        primaryCreds.Lid = Jid.LidDevice("100000000000001", 0);
+        await primaryDb.Device.SaveAsync(primaryCreds);
+
+        await using var companionDb = new SqliteBackend(":memory:");
+        DeviceCredentials compCreds = await companionDb.Device.LoadOrCreateAsync();
+        compCreds.Pn = Jid.PnDevice("15551110000", 1);
+        compCreds.Lid = Jid.LidDevice("100000000000001", 1);
+        await companionDb.Device.SaveAsync(compCreds);
+
+        var spkRecord = PreKeyManager.EncodeSignedPreKeyRecord(
+            compCreds.SignedPreKeyId,
+            compCreds.SignedPreKey,
+            compCreds.SignedPreKeySignature,
+            1700000000);
+        await companionDb.Signal.SaveSignedPreKeyAsync(new SignedPreKeyEntry(
+            compCreds.SignedPreKeyId,
+            spkRecord,
+            compCreds.SignedPreKeySignature,
+            1700000000));
+        var otpk = PreKeyManager.GeneratePreKeys(1, 1)[0];
+        await companionDb.Signal.SavePreKeysAsync([(otpk.Id, otpk.RecordBytes)]);
+
+        var bundle = new PreKeyBundle(
+            compCreds.RegistrationId,
+            1,
+            compCreds.SignedPreKeyId,
+            compCreds.SignedPreKey.PublicKey,
+            compCreds.SignedPreKeySignature,
+            compCreds.IdentityKey.PublicKey,
+            otpk.Id,
+            otpk.KeyPair.PublicKey);
+        SignalSession senderSession = SignalCipher.InitiateSession(bundle, primaryCreds.IdentityKey, primaryCreds.RegistrationId);
+
+        var hsProto = new HistorySync
+        {
+            SyncType = HistorySync.Types.HistorySyncType.Recent,
+            Progress = 100
+        };
+        var conv = new Conversation { Id = "15554440000@s.whatsapp.net", Name = "Dana" };
+        conv.Messages.Add(new HistorySyncMsg
+        {
+            Message = new WebMessageInfo
+            {
+                Key = new MessageKey { Id = "HIST-REUPLOADED-1", RemoteJid = "15554440000@s.whatsapp.net", FromMe = false },
+                MessageTimestamp = 1700000300,
+                Message = new Message { Conversation = "Reuploaded after CDN expiry" }
+            }
+        });
+        hsProto.Conversations.Add(conv);
+
+        byte[] expiredMediaKey = RandomNumberGenerator.GetBytes(32);
+        MediaUploadEncryptionResult reuploadedEnc = MediaCipher.EncryptForUpload(CompressZlib(hsProto.ToByteArray()), WaMediaType.History);
+
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var http = new MockMmsHttpClient();
+        // NOTE: "/v/expired-hist-1.enc" intentionally absent so CDN returns 404 NotFound.
+        http.StoredBlobs["/v/reupload-hist-2.enc"] = reuploadedEnc.DataToUpload;
+
+        var mediaClient = new MediaTransferClient(wire.Iq, http);
+        var historySync = new HistorySyncCoordinator(
+            companionDb,
+            cache,
+            mediaClient,
+            e => events.Writer.WriteAsync(e),
+            wire.Socket,
+            compCreds);
+        var retry = new RetryCoordinator(wire.Socket, companionDb, new PreKeyFetchClient(wire.Iq, companionDb, cache, compCreds), cache, compCreds, e => events.Writer.WriteAsync(e));
+        var receiver = new MessageReceiver(wire.Socket, companionDb, cache, compCreds, retry, e => events.Writer.WriteAsync(e), historySync: historySync);
+
+        static Node WrapEncryptedProtocolMessage(
+            SignalSession session,
+            DeviceCredentials sender,
+            DeviceCredentials recipient,
+            string stanzaId,
+            Message message)
+        {
+            SignalEncryptedPayload enc = SignalCipher.Encrypt(
+                session,
+                MessageFraming.EncodeAndPadMessage(message),
+                sender.IdentityKey,
+                sender.RegistrationId);
+            return new Node(
+                "message",
+                new Dictionary<string, NodeValue>
+                {
+                    ["id"] = stanzaId,
+                    ["from"] = sender.Lid!.Value,
+                    ["to"] = recipient.Lid!.Value,
+                    ["type"] = "text",
+                    ["t"] = "1700000301"
+                },
+                new Node[]
+                {
+                    new("enc", new Dictionary<string, NodeValue> { ["v"] = "2", ["type"] = enc.Type == SignalCiphertextType.PreKeyMessage ? "pkmsg" : "msg" }, enc.Bytes)
+                });
+        }
+
+        // 1) Initial HistorySyncNotification points to expired CDN path -> 404 triggers peer server-error receipt.
+        Node expiredStanza = WrapEncryptedProtocolMessage(
+            senderSession,
+            primaryCreds,
+            compCreds,
+            "HS-EXP-1",
+            new Message
+            {
+                ProtocolMessage = new Message.Types.ProtocolMessage
+                {
+                    Type = Message.Types.ProtocolMessage.Types.Type.HistorySyncNotification,
+                    HistorySyncNotification = new Message.Types.HistorySyncNotification
+                    {
+                        SyncType = Message.Types.HistorySyncType.Recent,
+                        DirectPath = "/v/expired-hist-1.enc",
+                        MediaKey = ByteString.CopyFrom(expiredMediaKey)
+                    }
+                }
+            });
+
+        Task handleExpiredTask = receiver.HandleMessageStanzaAsync(expiredStanza);
+
+        Node histSyncAck = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("receipt", histSyncAck.Tag);
+        Assert.AreEqual(ReceiptStanza.TypeHistSync, histSyncAck.GetAttr("type"));
+
+        Node nextNode = await wire.ReadClientNodeAsync();
+        while (nextNode.Tag == "iq")
+        {
+            wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = nextNode.GetAttr("id")!, ["type"] = "result" }, new Node[]
+            {
+                new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "HIST_EXP_AUTH", ["ttl"] = "3600" }, new Node[]
+                {
+                    new("host", new Dictionary<string, NodeValue> { ["hostname"] = "hist-exp-cdn.whatsapp.net", ["type"] = "primary" })
+                })
+            }));
+            nextNode = await wire.ReadClientNodeAsync();
+        }
+
+        Node serverErrReceipt = nextNode;
+        Assert.AreEqual("receipt", serverErrReceipt.Tag);
+        Assert.AreEqual("HS-EXP-1", serverErrReceipt.GetAttr("id"));
+        Assert.AreEqual("server-error", serverErrReceipt.GetAttr("type"));
+        Assert.AreEqual("peer", serverErrReceipt.GetAttr("category"));
+        Assert.AreEqual(compCreds.Lid!.Value.ToNonAd().ToString(), serverErrReceipt.GetAttr("to"));
+
+        // Cryptographically verify encrypted ServerErrorReceipt matches expiredMediaKey + "HS-EXP-1".
+        byte[] encP = ((NodeContent.BytesContent)serverErrReceipt.GetChild("encrypt")!.GetChild("enc_p")!.Content!).Bytes;
+        byte[] encIv = ((NodeContent.BytesContent)serverErrReceipt.GetChild("encrypt")!.GetChild("enc_iv")!.Content!).Bytes;
+        byte[] derivedKey = MediaRetryCrypto.DeriveKey(expiredMediaKey);
+        byte[] plain = new byte[encP.Length - MediaRetryCrypto.TagSizeBytes];
+        using (var aes = new AesGcm(derivedKey, MediaRetryCrypto.TagSizeBytes))
+        {
+            aes.Decrypt(encIv, encP.AsSpan(0, plain.Length), encP.AsSpan(plain.Length), plain, Encoding.UTF8.GetBytes("HS-EXP-1"));
+        }
+        Assert.AreEqual("HS-EXP-1", ServerErrorReceipt.Parser.ParseFrom(plain).StanzaId);
+
+        await handleExpiredTask;
+        Node expMsgAck = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("ack", expMsgAck.Tag);
+        Assert.AreEqual("HS-EXP-1", expMsgAck.GetAttr("id"));
+
+        Assert.AreEqual(0, await historySync.DrainPendingAsync(), "reuploadPending row must not hammer expired URL");
+
+        // 2) Primary phone responds with a re-uploaded chunk carrying OriginalMessageId = "HS-EXP-1".
+        Node reuploadStanza = WrapEncryptedProtocolMessage(
+            senderSession,
+            primaryCreds,
+            compCreds,
+            "HS-REUPLOAD-2",
+            new Message
+            {
+                ProtocolMessage = new Message.Types.ProtocolMessage
+                {
+                    Type = Message.Types.ProtocolMessage.Types.Type.HistorySyncNotification,
+                    HistorySyncNotification = new Message.Types.HistorySyncNotification
+                    {
+                        SyncType = Message.Types.HistorySyncType.Recent,
+                        OriginalMessageId = "HS-EXP-1",
+                        DirectPath = "/v/reupload-hist-2.enc",
+                        MediaKey = ByteString.CopyFrom(reuploadedEnc.MediaKey32),
+                        FileSha256 = ByteString.CopyFrom(reuploadedEnc.FileSha256),
+                        FileEncSha256 = ByteString.CopyFrom(reuploadedEnc.FileEncSha256)
+                    }
+                }
+            });
+
+        Task handleReuploadTask = receiver.HandleMessageStanzaAsync(reuploadStanza);
+        Node reuploadAck = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("HS-REUPLOAD-2", reuploadAck.GetAttr("id"));
+        Assert.AreEqual(ReceiptStanza.TypeHistSync, reuploadAck.GetAttr("type"));
+
+        await handleReuploadTask;
+
+        Assert.AreEqual(0, (await companionDb.History.GetPendingHistorySyncsAsync()).Count);
+        IReadOnlyList<MessageRecord> recovered = await companionDb.History.GetMessagesAsync("15554440000@s.whatsapp.net", null, 10);
+        Assert.AreEqual(1, recovered.Count);
+        Assert.AreEqual("HIST-REUPLOADED-1", recovered[0].Id);
+        Assert.AreEqual("Reuploaded after CDN expiry", recovered[0].Text);
+    }
+
+    [TestMethod]
+    public async Task InitialBootstrapNotification_TransientFailure_IsNotPersistedInPendingQueue()
+    {
+        await using var primaryDb = new SqliteBackend(":memory:");
+        DeviceCredentials primaryCreds = await primaryDb.Device.LoadOrCreateAsync();
+        primaryCreds.Pn = Jid.PnDevice("15551110000", 0);
+        primaryCreds.Lid = Jid.LidDevice("100000000000001", 0);
+        await primaryDb.Device.SaveAsync(primaryCreds);
+
+        await using var companionDb = new SqliteBackend(":memory:");
+        DeviceCredentials compCreds = await companionDb.Device.LoadOrCreateAsync();
+        compCreds.Pn = Jid.PnDevice("15551110000", 1);
+        compCreds.Lid = Jid.LidDevice("100000000000001", 1);
+        await companionDb.Device.SaveAsync(compCreds);
+
+        var spkRecord = PreKeyManager.EncodeSignedPreKeyRecord(
+            compCreds.SignedPreKeyId,
+            compCreds.SignedPreKey,
+            compCreds.SignedPreKeySignature,
+            1700000000);
+        await companionDb.Signal.SaveSignedPreKeyAsync(new SignedPreKeyEntry(
+            compCreds.SignedPreKeyId,
+            spkRecord,
+            compCreds.SignedPreKeySignature,
+            1700000000));
+        var otpk = PreKeyManager.GeneratePreKeys(1, 1)[0];
+        await companionDb.Signal.SavePreKeysAsync([(otpk.Id, otpk.RecordBytes)]);
+
+        var bundle = new PreKeyBundle(
+            compCreds.RegistrationId,
+            1,
+            compCreds.SignedPreKeyId,
+            compCreds.SignedPreKey.PublicKey,
+            compCreds.SignedPreKeySignature,
+            compCreds.IdentityKey.PublicKey,
+            otpk.Id,
+            otpk.KeyPair.PublicKey);
+        SignalSession senderSession = SignalCipher.InitiateSession(bundle, primaryCreds.IdentityKey, primaryCreds.RegistrationId);
+
+        var hsProto = new HistorySync
+        {
+            SyncType = HistorySync.Types.HistorySyncType.InitialBootstrap,
+            Progress = 0
+        };
+        var conv = new Conversation { Id = "15559990000@s.whatsapp.net", Name = "Bootstrap User" };
+        conv.Messages.Add(new HistorySyncMsg
+        {
+            Message = new WebMessageInfo
+            {
+                Key = new MessageKey { Id = "HIST-BOOT-1", RemoteJid = "15559990000@s.whatsapp.net", FromMe = false },
+                MessageTimestamp = 1700000400,
+                Message = new Message { Conversation = "Bootstrap inline retry test" }
+            }
+        });
+        hsProto.Conversations.Add(conv);
+
+        MediaUploadEncryptionResult encHist = MediaCipher.EncryptForUpload(CompressZlib(hsProto.ToByteArray()), WaMediaType.History);
+
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var http = new MockMmsHttpClient();
+        http.StoredBlobs["/v/hist-boot-1.enc"] = encHist.DataToUpload;
+        http.FailingHosts.Add("hist-boot-cdn.whatsapp.net");
+
+        var mediaClient = new MediaTransferClient(wire.Iq, http);
+        var historySync = new HistorySyncCoordinator(companionDb, cache, mediaClient, e => events.Writer.WriteAsync(e), wire.Socket, compCreds);
+        var retry = new RetryCoordinator(wire.Socket, companionDb, new PreKeyFetchClient(wire.Iq, companionDb, cache, compCreds), cache, compCreds, e => events.Writer.WriteAsync(e));
+        var receiver = new MessageReceiver(wire.Socket, companionDb, cache, compCreds, retry, e => events.Writer.WriteAsync(e), historySync: historySync);
+
+        var msg = new Message
+        {
+            ProtocolMessage = new Message.Types.ProtocolMessage
+            {
+                Type = Message.Types.ProtocolMessage.Types.Type.HistorySyncNotification,
+                HistorySyncNotification = new Message.Types.HistorySyncNotification
+                {
+                    SyncType = Message.Types.HistorySyncType.InitialBootstrap,
+                    DirectPath = "/v/hist-boot-1.enc",
+                    MediaKey = ByteString.CopyFrom(encHist.MediaKey32),
+                    FileSha256 = ByteString.CopyFrom(encHist.FileSha256),
+                    FileEncSha256 = ByteString.CopyFrom(encHist.FileEncSha256),
+                    FileLength = 2048
+                }
+            }
+        };
+
+        SignalEncryptedPayload encrypted = SignalCipher.Encrypt(
+            senderSession,
+            MessageFraming.EncodeAndPadMessage(msg),
+            primaryCreds.IdentityKey,
+            primaryCreds.RegistrationId);
+
+        var bootStanza = new Node(
+            "message",
+            new Dictionary<string, NodeValue>
+            {
+                ["id"] = "HS-BOOT-1",
+                ["from"] = primaryCreds.Lid!.Value,
+                ["to"] = compCreds.Lid!.Value,
+                ["type"] = "text",
+                ["t"] = "1700000401"
+            },
+            new Node[]
+            {
+                new("enc", new Dictionary<string, NodeValue> { ["v"] = "2", ["type"] = encrypted.Type == SignalCiphertextType.PreKeyMessage ? "pkmsg" : "msg" }, encrypted.Bytes)
+            });
+
+        Task handleTask = receiver.HandleMessageStanzaAsync(bootStanza);
+
+        Node ack = await wire.ReadClientNodeAsync();
+        Assert.AreEqual(ReceiptStanza.TypeHistSync, ack.GetAttr("type"));
+
+        // ProcessCriticalBootstrapNotificationAsync retries up to 3 attempts, and each failed CDN pass
+        // triggers a forceRefresh media_conn IQ in MediaTransferClient. Answer all media_conn IQs until handleTask completes.
+        while (!handleTask.IsCompleted)
+        {
+            Task<Node> nextNodeTask = wire.ReadClientNodeAsync();
+            Task completed = await Task.WhenAny(handleTask, nextNodeTask);
+            if (completed == handleTask)
+            {
+                break;
+            }
+
+            Node mcReq = await nextNodeTask;
+            if (mcReq.Tag != "iq")
+            {
+                continue;
+            }
+            wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mcReq.GetAttr("id")!, ["type"] = "result" }, new Node[]
+            {
+                new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "HIST_BOOT_AUTH", ["ttl"] = "3600" }, new Node[]
+                {
+                    new("host", new Dictionary<string, NodeValue> { ["hostname"] = "hist-boot-cdn.whatsapp.net", ["type"] = "primary" })
+                })
+            }));
+        }
+
+        await handleTask;
+
+        // HistorySyncNotificationReceivedEvent was emitted immediately before download, followed by failure.
+        WhatsAppEvent ev1 = await events.Reader.ReadAsync();
+        Assert.IsInstanceOfType<HistorySyncNotificationReceivedEvent>(ev1);
+        Assert.AreEqual(HistorySync.Types.HistorySyncType.InitialBootstrap, ((HistorySyncNotificationReceivedEvent)ev1).SyncType);
+        Assert.AreEqual(2048UL, ((HistorySyncNotificationReceivedEvent)ev1).FileLength);
+
+        WhatsAppEvent ev2 = await events.Reader.ReadAsync();
+        Assert.IsInstanceOfType<DecryptionFailureEvent>(ev2);
+
+        // InitialBootstrap must NEVER sit in pending_history_syncs to replay stale state hours later.
+        Assert.AreEqual(0, (await companionDb.History.GetPendingHistorySyncRecordsAsync()).Count);
+    }
+
+    [TestMethod]
+    public async Task DrainPendingAsync_PipelinesMultipleChunks_AndAppliesAllReadyRows()
+    {
+        await using var companionDb = new SqliteBackend(":memory:");
+        await companionDb.InitializeAsync();
+
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        await using var wire = new LocalWirePair();
+        await using var router = new StanzaRouter(wire.Socket, wire.Iq, new StanzaHandlers());
+        var http = new MockMmsHttpClient();
+
+        for (int i = 1; i <= 4; i++)
+        {
+            var hs = new HistorySync
+            {
+                SyncType = HistorySync.Types.HistorySyncType.Recent,
+                ChunkOrder = (uint)i,
+                Progress = (uint)(i * 25)
+            };
+            var conv = new Conversation { Id = $"1555000000{i}@s.whatsapp.net", Name = $"Chat {i}" };
+            conv.Messages.Add(new HistorySyncMsg
+            {
+                Message = new WebMessageInfo
+                {
+                    Key = new MessageKey { Id = $"PIPE-{i}", RemoteJid = conv.Id, FromMe = false },
+                    MessageTimestamp = (ulong)(1_700_000_000 + i),
+                    Message = new Message { Conversation = $"Message {i}" }
+                }
+            });
+            hs.Conversations.Add(conv);
+
+            MediaUploadEncryptionResult enc = MediaCipher.EncryptForUpload(CompressZlib(hs.ToByteArray()), WaMediaType.History);
+            string path = $"/v/pipe-{i}.enc";
+            http.StoredBlobs[path] = enc.DataToUpload;
+
+            var notif = new Message.Types.HistorySyncNotification
+            {
+                SyncType = Message.Types.HistorySyncType.Recent,
+                ChunkOrder = (uint)i,
+                Progress = (uint)(i * 25),
+                DirectPath = path,
+                MediaKey = ByteString.CopyFrom(enc.MediaKey32),
+                FileSha256 = ByteString.CopyFrom(enc.FileSha256),
+                FileEncSha256 = ByteString.CopyFrom(enc.FileEncSha256)
+            };
+            await companionDb.History.EnqueuePendingHistorySyncAsync($"HS-PIPE-{i}", notif.ToByteArray());
+        }
+
+        var mediaClient = new MediaTransferClient(wire.Iq, http);
+        var historySync = new HistorySyncCoordinator(companionDb, cache, mediaClient, e => events.Writer.WriteAsync(e));
+
+        Task<int> drainTask = historySync.DrainPendingAsync();
+
+        // Respond to initial media_conn IQ query cleanly.
+        Node mcReq = await wire.ReadClientNodeAsync();
+        Assert.AreEqual("iq", mcReq.Tag);
+        wire.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = mcReq.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("media_conn", new Dictionary<string, NodeValue> { ["auth"] = "PIPE_AUTH", ["ttl"] = "3600" }, new Node[]
+            {
+                new("host", new Dictionary<string, NodeValue> { ["hostname"] = "pipe-cdn.whatsapp.net", ["type"] = "primary" })
+            })
+        }));
+
+        int recovered = await drainTask;
+        Assert.AreEqual(4, recovered);
+        Assert.AreEqual(0, (await companionDb.History.GetPendingHistorySyncRecordsAsync()).Count);
+        Assert.AreEqual(4, await companionDb.History.GetChatCountAsync());
+        Assert.AreEqual(4, await companionDb.History.GetMessageCountAsync());
+
+        HistorySyncProgressState? state = await companionDb.History.GetHistorySyncProgressStateAsync();
+        Assert.IsNotNull(state);
+        Assert.IsTrue(state.RecentCompleted);
+        Assert.AreEqual(4, state.LastChunkOrder);
+        Assert.AreEqual(4, state.TotalChunks);
+        Assert.AreEqual(100, state.LatestProgress);
+    }
+
+    [TestMethod]
+    public async Task HistorySyncCoordinator_PersistsInitialBootstrapCompletion_SkipsDuplicates_And_DropsInvalidOnDemandChunks()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await backend.InitializeAsync();
+        var cache = new LidPnCache();
+        var events = Channel.CreateUnbounded<WhatsAppEvent>();
+        var historySync = new HistorySyncCoordinator(backend, cache, mediaClient: null, e => events.Writer.WriteAsync(e));
+
+        // 1) InitialBootstrap sets InitialCompleted = true
+        var bootProto1 = new HistorySync { SyncType = HistorySync.Types.HistorySyncType.InitialBootstrap, ChunkOrder = 0, Progress = 100 };
+        bootProto1.Conversations.Add(new Conversation { Id = "15553330001@s.whatsapp.net", Name = "First" });
+        var bootNotif1 = new Message.Types.HistorySyncNotification
+        {
+            SyncType = Message.Types.HistorySyncType.InitialBootstrap,
+            ChunkOrder = 0,
+            Progress = 100,
+            InitialHistBootstrapInlinePayload = ByteString.CopyFrom(CompressZlib(bootProto1.ToByteArray()))
+        };
+        HistorySyncBatch b1 = await historySync.ProcessNotificationAsync(bootNotif1);
+        Assert.AreEqual(1, b1.Conversations.Count);
+
+        HistorySyncProgressState? state = await backend.History.GetHistorySyncProgressStateAsync();
+        Assert.IsNotNull(state);
+        Assert.IsTrue(state.InitialCompleted);
+
+        // 2) Duplicate InitialBootstrap is skipped without overwriting/persisting
+        var bootProto2 = new HistorySync { SyncType = HistorySync.Types.HistorySyncType.InitialBootstrap, ChunkOrder = 0, Progress = 100 };
+        bootProto2.Conversations.Add(new Conversation { Id = "15553330002@s.whatsapp.net", Name = "Duplicate" });
+        var bootNotif2 = new Message.Types.HistorySyncNotification
+        {
+            SyncType = Message.Types.HistorySyncType.InitialBootstrap,
+            ChunkOrder = 0,
+            Progress = 100,
+            InitialHistBootstrapInlinePayload = ByteString.CopyFrom(CompressZlib(bootProto2.ToByteArray()))
+        };
+        HistorySyncBatch b2 = await historySync.ProcessNotificationAsync(bootNotif2);
+        Assert.AreEqual(0, b2.Conversations.Count);
+        Assert.AreEqual(1, await backend.History.GetChatCountAsync());
+
+        // 3) ON_DEMAND with != 1 conversations (0 or 2) is dropped per WAWebHandleHistorySyncChunk
+        var badOnDemandProto = new HistorySync { SyncType = HistorySync.Types.HistorySyncType.OnDemand, Progress = 100 };
+        badOnDemandProto.Conversations.Add(new Conversation { Id = "15553330003@s.whatsapp.net", Name = "A" });
+        badOnDemandProto.Conversations.Add(new Conversation { Id = "15553330004@s.whatsapp.net", Name = "B" });
+        var badOnDemandNotif = new Message.Types.HistorySyncNotification
+        {
+            SyncType = Message.Types.HistorySyncType.OnDemand,
+            Progress = 100,
+            InitialHistBootstrapInlinePayload = ByteString.CopyFrom(CompressZlib(badOnDemandProto.ToByteArray()))
+        };
+        HistorySyncBatch b3 = await historySync.ProcessNotificationAsync(badOnDemandNotif);
+        Assert.AreEqual(0, b3.Conversations.Count);
+        Assert.AreEqual(1, await backend.History.GetChatCountAsync());
     }
 }

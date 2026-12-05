@@ -62,6 +62,7 @@ public sealed class CallEngine
     private readonly RecvRocTracker _audioRecvRoc = new();
     private readonly RecvRocTracker _videoRecvRoc = new();
     private readonly JitterBuffer _audioJitter = new();
+    private readonly H264Depacketizer _videoDepacketizer = new();
 
     private readonly RtpStream _audioTxStream;
     private readonly RtpStream _videoTxStream;
@@ -92,7 +93,10 @@ public sealed class CallEngine
     public CallEngine(CallEngineConfig config, Func<byte[]>? txIdGenerator = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
-        if (config.CallKey32.Length != CallCrypto.CallKeySize)
+        ArgumentNullException.ThrowIfNull(config.RelayEndpoint);
+        ArgumentNullException.ThrowIfNull(config.RelayToken);
+        ArgumentNullException.ThrowIfNull(config.IntegrityKey);
+        if (config.CallKey32 is null || config.CallKey32.Length != CallCrypto.CallKeySize)
         {
             throw new ArgumentException($"CallKey32 must be {CallCrypto.CallKeySize} bytes.", nameof(config));
         }
@@ -129,7 +133,11 @@ public sealed class CallEngine
         RelayAddress primary = config.RelayEndpoint.Addresses.FirstOrDefault(a => !string.IsNullOrEmpty(a.Ipv4))
             ?? config.RelayEndpoint.Addresses.FirstOrDefault()
             ?? throw new ArgumentException("RelayEndpoint has no addresses.", nameof(config));
-        _relayHost = primary.Ipv4 ?? primary.Ipv6 ?? throw new ArgumentException("RelayAddress has no host.", nameof(config));
+        _relayHost = !string.IsNullOrEmpty(primary.Ipv4)
+            ? primary.Ipv4
+            : (!string.IsNullOrEmpty(primary.Ipv6)
+                ? primary.Ipv6
+                : throw new ArgumentException("RelayAddress has no host.", nameof(config)));
         _relayPort = primary.Port;
         _relayXorEndpoint = StunRelayCodec.EncodeXorRelayEndpoint(_relayHost, _relayPort)
             ?? new byte[6];
@@ -252,7 +260,7 @@ public sealed class CallEngine
     public void SendVideoFrame(VideoFrame frame, long nowMs)
     {
         ArgumentNullException.ThrowIfNull(frame);
-        if (!VideoEnabled || _phase is not (CallEnginePhase.RelayReady or CallEnginePhase.MediaActive))
+        if (!VideoEnabled || frame.AnnexBOrAccessUnit.Length == 0 || _phase is not (CallEnginePhase.RelayReady or CallEnginePhase.MediaActive))
         {
             return;
         }
@@ -373,8 +381,11 @@ public sealed class CallEngine
 
             if (isVideo)
             {
-                bool isIdr = H264Packetizer.ContainsIdr(payload);
-                _outputs.Enqueue(new DecodedVideoOutput(new VideoFrame(payload, hdr.Timestamp, isIdr)));
+                if (_videoDepacketizer.Push(hdr.SequenceNumber, hdr.Timestamp, payload) is { } frameBytes)
+                {
+                    bool isIdr = H264Packetizer.ContainsIdr(frameBytes);
+                    _outputs.Enqueue(new DecodedVideoOutput(new VideoFrame(frameBytes, hdr.Timestamp, isIdr)));
+                }
             }
             else
             {

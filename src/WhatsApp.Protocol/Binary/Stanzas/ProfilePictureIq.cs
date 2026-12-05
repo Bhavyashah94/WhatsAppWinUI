@@ -83,7 +83,8 @@ public static class ProfilePictureIq
         int? size = null,
         byte[]? tcToken = null,
         bool isCommunity = false,
-        string query = "url")
+        string query = "url",
+        Jid? parentGroupJid = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(iqId);
 
@@ -96,16 +97,22 @@ public static class ProfilePictureIq
         {
             picAttrs["id"] = existingId;
         }
+        if (isCommunity || parentGroupJid is not null)
+        {
+            Jid targetBare = targetJid.ToNonAd();
+            Jid iqTo = parentGroupJid is Jid pg ? pg.ToNonAd() : targetBare;
+            bool isParent = (isCommunity && parentGroupJid is null) || iqTo == targetBare;
+            picAttrs[isParent ? "parent_group_jid" : "sub_group_jid"] = targetBare;
+            var picNode = new Node("picture", picAttrs);
+            Dictionary<string, NodeValue>? picturesAttrs = size is int commSize && commSize > 0
+                ? new Dictionary<string, NodeValue>(StringComparer.Ordinal) { ["size"] = commSize.ToString(CultureInfo.InvariantCulture) }
+                : null;
+            return StanzaBuilder.Iq(iqId, "get", CommunityXmlns, iqTo, new Node("pictures", picturesAttrs, new[] { picNode }));
+        }
+
         if (size is int s && s > 0)
         {
             picAttrs["size"] = s.ToString(CultureInfo.InvariantCulture);
-        }
-
-        if (isCommunity)
-        {
-            picAttrs["parent_group_jid"] = targetJid;
-            var picNode = new Node("picture", picAttrs);
-            return StanzaBuilder.Iq(iqId, "get", CommunityXmlns, targetJid, new Node("pictures", new[] { picNode }));
         }
 
         if (commonGid is Jid cg)
@@ -143,6 +150,32 @@ public static class ProfilePictureIq
         Node? pictureNode = responseIq.GetChild("pictures")?.GetChild("picture")
             ?? responseIq.GetChild("picture");
 
+        // Canonical WASmaxProfilePictureGetRPC / WASmaxGroupsGetGroupProfilePicturesRPC place <error>
+        // directly under <iq type="error">; also accept <error> nested under <picture>.
+        if ((responseIq.GetChild("error") ?? pictureNode?.GetChild("error")) is { } errNode)
+        {
+            string codeStr = errNode.GetAttr("code") ?? "0";
+            int code = int.TryParse(codeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int c) ? c : 0;
+            if (code == 404)
+            {
+                return new ProfilePictureLookupResult(ProfilePictureLookupStatus.NotFound);
+            }
+            if (code is 401 or 403)
+            {
+                return new ProfilePictureLookupResult(ProfilePictureLookupStatus.NotAuthorized);
+            }
+
+            string text = errNode.GetAttr("text") ?? "unknown error";
+            string? errType = errNode.GetAttr("type");
+            int? backoff = int.TryParse(errNode.GetAttr("backoff"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int b) ? b : null;
+            throw new ProfilePictureIqException(code, $"Profile picture error {code}: {text}", errType, backoff);
+        }
+
+        if (string.Equals(responseIq.GetAttr("type"), "error", StringComparison.Ordinal))
+        {
+            throw new ProfilePictureIqException(0, "Profile picture error 0: unknown error");
+        }
+
         if (pictureNode is null)
         {
             // Also check live WASmaxProfilePictureGetRPC <avatar> children on root <iq>
@@ -160,25 +193,6 @@ public static class ProfilePictureIq
 
             return new ProfilePictureLookupResult(
                 hadExistingId ? ProfilePictureLookupStatus.Unchanged : ProfilePictureLookupStatus.NotFound);
-        }
-
-        if (pictureNode.GetChild("error") is { } errNode)
-        {
-            string codeStr = errNode.GetAttr("code") ?? "0";
-            int code = int.TryParse(codeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int c) ? c : 0;
-            if (code == 404)
-            {
-                return new ProfilePictureLookupResult(ProfilePictureLookupStatus.NotFound);
-            }
-            if (code is 401 or 403)
-            {
-                return new ProfilePictureLookupResult(ProfilePictureLookupStatus.NotAuthorized);
-            }
-
-            string text = errNode.GetAttr("text") ?? "unknown error";
-            string? errType = errNode.GetAttr("type");
-            int? backoff = int.TryParse(errNode.GetAttr("backoff"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int b) ? b : null;
-            throw new ProfilePictureIqException(code, $"Profile picture error {code}: {text}", errType, backoff);
         }
 
         string? status = pictureNode.GetAttr("status");

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Microsoft.Data.Sqlite;
 using WhatsApp.Protocol.Abstractions;
 
@@ -43,13 +44,42 @@ internal sealed class SqliteAppSyncStore : IAppSyncStore
                 SELECT key_id
                 FROM app_state_keys
                 WHERE device_id = $deviceId AND length(key_data) = 32
-                ORDER BY rowid DESC
-                LIMIT 1;
+                ORDER BY rowid DESC;
                 """;
             cmd.Parameters.AddWithValue("$deviceId", _deviceId);
 
-            object? scalar = await cmd.ExecuteScalarAsync(token).ConfigureAwait(false);
-            return scalar as byte[];
+            using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+            byte[]? bestStandard = null;
+            uint bestEpoch = 0;
+            ushort bestDeviceId = ushort.MaxValue;
+            byte[]? fallbackLatest = null;
+
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                byte[] candidate = (byte[])reader.GetValue(0);
+                fallbackLatest ??= candidate;
+
+                if (candidate.Length < 6)
+                {
+                    continue;
+                }
+
+                // Canonical 6-byte Syncd keyId: [keyDeviceId: uint16 BE][keyEpoch: uint32 BE]
+                // (WAWebSyncdKeyManagementUtils.getKeyDeviceId / getKeyEpoch, WAWebSyncdKeyManagement.getNewestKeyPair).
+                ushort keyDeviceId = BinaryPrimitives.ReadUInt16BigEndian(candidate.AsSpan(0, 2));
+                uint keyEpoch = BinaryPrimitives.ReadUInt32BigEndian(candidate.AsSpan(2, 4));
+
+                if (bestStandard is null
+                    || keyEpoch > bestEpoch
+                    || (keyEpoch == bestEpoch && keyDeviceId < bestDeviceId))
+                {
+                    bestStandard = candidate;
+                    bestEpoch = keyEpoch;
+                    bestDeviceId = keyDeviceId;
+                }
+            }
+
+            return bestStandard ?? fallbackLatest;
         }, ct));
 
     public ValueTask SaveSyncKeyAsync(byte[] keyId, byte[] keyData, CancellationToken ct = default)
@@ -97,6 +127,60 @@ internal sealed class SqliteAppSyncStore : IAppSyncStore
             ulong version = unchecked((ulong)reader.GetInt64(0));
             byte[] ltHash = (byte[])reader.GetValue(1);
             return (version, ltHash);
+        }, ct));
+    }
+
+    public ValueTask<AppSyncCollectionMetadata?> GetCollectionMetadataAsync(string collection, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(collection);
+
+        return new(_runner.RunReadAsync<AppSyncCollectionMetadata?>(async (conn, token) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT state, finite_failure_start_time_ms, is_mac_mismatch_fatal
+                FROM app_state_versions
+                WHERE collection = $collection AND device_id = $deviceId;
+                """;
+            cmd.Parameters.AddWithValue("$collection", collection);
+            cmd.Parameters.AddWithValue("$deviceId", _deviceId);
+
+            using var reader = await cmd.ExecuteReaderAsync(token).ConfigureAwait(false);
+            if (!await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            string state = reader.IsDBNull(0) ? "active" : reader.GetString(0);
+            long? failureStart = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+            bool fatal = !reader.IsDBNull(2) && reader.GetInt64(2) != 0;
+            return new AppSyncCollectionMetadata(state, failureStart, fatal);
+        }, ct));
+    }
+
+    public ValueTask SaveCollectionMetadataAsync(string collection, AppSyncCollectionMetadata metadata, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(collection);
+        ArgumentNullException.ThrowIfNull(metadata);
+
+        return new(_runner.RunWriteTransactionAsync(async (conn, token) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO app_state_versions (collection, device_id, version, lt_hash, state, finite_failure_start_time_ms, is_mac_mismatch_fatal)
+                VALUES ($collection, $deviceId, 0, $emptyHash, $state, $failureStart, $fatal)
+                ON CONFLICT(collection, device_id) DO UPDATE SET
+                    state = excluded.state,
+                    finite_failure_start_time_ms = excluded.finite_failure_start_time_ms,
+                    is_mac_mismatch_fatal = excluded.is_mac_mismatch_fatal;
+                """;
+            cmd.Parameters.AddWithValue("$collection", collection);
+            cmd.Parameters.AddWithValue("$deviceId", _deviceId);
+            cmd.Parameters.AddWithValue("$emptyHash", new byte[LtHashLength]);
+            cmd.Parameters.AddWithValue("$state", metadata.State ?? "active");
+            cmd.Parameters.AddWithValue("$failureStart", (object?)metadata.FiniteFailureStartTimeMs ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$fatal", metadata.IsMacMismatchFatal ? 1 : 0);
+            await cmd.ExecuteNonQueryAsync(token).ConfigureAwait(false);
         }, ct));
     }
 

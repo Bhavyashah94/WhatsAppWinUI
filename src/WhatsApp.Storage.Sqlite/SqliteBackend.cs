@@ -49,9 +49,5 @@ public sealed class SqliteBackend : IWhatsAppBackend
     public IMsgSecretStore MsgSecrets => _msgSecrets;
     public IMessageHistoryStore History => _history;
 
-    public ValueTask DisposeAsync()
-    {
-        Runner.Dispose();
-        return ValueTask.CompletedTask;
-    }
+    public ValueTask DisposeAsync() => Runner.DisposeAsync();
 }

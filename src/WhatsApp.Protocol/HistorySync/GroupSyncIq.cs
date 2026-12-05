@@ -11,7 +11,9 @@ public sealed record GroupMetadataRecord(
     string? Description,
     bool Restrict = false,
     bool Announce = false,
-    int ParticipantsCount = 0
+    int ParticipantsCount = 0,
+    string? ParentGroupJid = null,
+    bool IsParentGroup = false
 );
 
 public interface IGroupRegistry
@@ -59,12 +61,14 @@ public static class GroupSyncIq
 {
     public const string GroupServer = "g.us";
     public const string GroupXmlns = "w:g2";
+    public const int MaxParticipatingGroups = 10_000;
+    public const int MaxGroupParticipants = 19_999;
 
     /// <summary>
     /// Builds an IQ request to fetch all participating groups:
-    /// &lt;iq id="{id}" to="g.us" type="get" xmlns="w:g2"&gt;&lt;participating/&gt;&lt;/iq&gt;
+    /// &lt;iq id="{id}" to="g.us" type="get" xmlns="w:g2"&gt;&lt;participating&gt;...&lt;/participating&gt;&lt;/iq&gt;
     /// </summary>
-    public static Node BuildParticipatingIq(string iqId)
+    public static Node BuildParticipatingIq(string iqId, bool includeParticipants = false, bool includeDescription = false)
     {
         var attrs = new Dictionary<string, NodeValue>(StringComparer.Ordinal)
         {
@@ -74,7 +78,19 @@ public static class GroupSyncIq
             ["xmlns"] = GroupXmlns
         };
 
-        var child = new Node("participating");
+        var participatingChildren = new List<Node>();
+        if (includeParticipants)
+        {
+            participatingChildren.Add(new Node("participants"));
+        }
+        if (includeDescription)
+        {
+            participatingChildren.Add(new Node("description"));
+        }
+
+        var child = participatingChildren.Count > 0
+            ? new Node("participating", null, participatingChildren.ToArray())
+            : new Node("participating");
         return new Node("iq", attrs, new Node[] { child });
     }
 
@@ -83,6 +99,17 @@ public static class GroupSyncIq
     /// </summary>
     public static IReadOnlyList<GroupMetadataRecord> ParseParticipatingResponse(Node responseNode)
     {
+        ArgumentNullException.ThrowIfNull(responseNode);
+
+        if (responseNode.Tag == "iq")
+        {
+            string? iqType = responseNode.GetAttr("type");
+            if (iqType is not null && !string.Equals(iqType, "result", StringComparison.OrdinalIgnoreCase))
+            {
+                return Array.Empty<GroupMetadataRecord>();
+            }
+        }
+
         var results = new List<GroupMetadataRecord>();
 
         // Find <groups> or examine children directly
@@ -90,7 +117,7 @@ public static class GroupSyncIq
             ? responseNode
             : responseNode.GetChild("groups") ?? responseNode;
 
-        foreach (var groupNode in groupsContainer.GetChildren("group"))
+        foreach (var groupNode in groupsContainer.GetChildren("group").Take(MaxParticipatingGroups))
         {
             string? id = groupNode.GetAttr("id");
             if (string.IsNullOrWhiteSpace(id)) continue;
@@ -105,21 +132,30 @@ public static class GroupSyncIq
                 creation = cVal;
             }
 
-            bool restrict = groupNode.GetAttr("restrict") == "true" || groupNode.GetAttr("restrict") == "1";
-            bool announce = groupNode.GetAttr("announce") == "true" || groupNode.GetAttr("announce") == "1";
+            bool restrict = groupNode.GetChild("locked") is not null
+                || groupNode.GetAttr("restrict") is "true" or "1";
+            bool announce = groupNode.GetChild("announcement") is not null
+                || groupNode.GetAttr("announce") is "true" or "1";
 
             string? description = null;
             var descNode = groupNode.GetChild("description");
-            if (descNode?.Content is NodeContent.StringContent sc)
+            var descBodyNode = descNode?.GetChild("body") ?? descNode;
+            if (descBodyNode?.Content is NodeContent.StringContent sc)
             {
                 description = sc.Text;
             }
-            else if (descNode?.Content is NodeContent.BytesContent bc)
+            else if (descBodyNode?.Content is NodeContent.BytesContent bc)
             {
                 description = System.Text.Encoding.UTF8.GetString(bc.Bytes);
             }
 
-            int participantsCount = groupNode.GetChildren("participant").Count();
+            int participantsCount = groupNode.GetChildren("participant").Take(MaxGroupParticipants).Count();
+            if (participantsCount == 0
+                && int.TryParse(groupNode.GetAttr("size"), out int sizeAttr)
+                && sizeAttr is >= 0 and <= MaxGroupParticipants)
+            {
+                participantsCount = sizeAttr;
+            }
 
             results.Add(new GroupMetadataRecord(
                 normalizedId,

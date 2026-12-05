@@ -5,8 +5,8 @@ using WhatsApp.Protocol.Binary;
 namespace WhatsApp.Api;
 
 /// <summary>
-/// Business Labels (<c>label_edit</c>, <c>label_jid</c>, <c>label_message</c>, <c>label_reordering</c>)
-/// via AppState (<c>regular</c> collection) matching <c>src/features/labels.rs</c>.
+/// Business Labels (<c>label_edit</c>, <c>label_jid</c>, <c>label_message</c>, <c>label_reordering</c>,
+/// <c>label_sublist</c>) via AppState (<c>regular</c> collection).
 /// </summary>
 public sealed class LabelsClient
 {
@@ -19,20 +19,54 @@ public sealed class LabelsClient
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    public Task CreateOrUpdateLabelAsync(string labelId, string name, int color, CancellationToken ct = default)
+    public Task CreateOrUpdateLabelAsync(string labelId, string name, int color, CancellationToken ct = default) =>
+        CreateOrUpdateLabelAsync(labelId, name, color, predefinedId: null, orderIndex: null, isActive: null, type: null, isImmutable: null, ct);
+
+    public Task CreateOrUpdateLabelAsync(
+        string labelId,
+        string name,
+        int color,
+        int? predefinedId,
+        int? orderIndex = null,
+        bool? isActive = null,
+        SyncActionValue.Types.LabelEditAction.Types.ListType? type = null,
+        bool? isImmutable = null,
+        CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(labelId);
         ArgumentException.ThrowIfNullOrEmpty(name);
 
+        var action = new SyncActionValue.Types.LabelEditAction
+        {
+            Name = name,
+            Color = color,
+            Deleted = false
+        };
+        if (predefinedId is { } pid)
+        {
+            action.PredefinedId = pid;
+        }
+        if (orderIndex is { } oid)
+        {
+            action.OrderIndex = oid;
+        }
+        if (isActive is { } active)
+        {
+            action.IsActive = active;
+        }
+        if (type is { } listType)
+        {
+            action.Type = listType;
+        }
+        if (isImmutable is { } immutable)
+        {
+            action.IsImmutable = immutable;
+        }
+
         var value = new SyncActionValue
         {
             Timestamp = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds(),
-            LabelEditAction = new SyncActionValue.Types.LabelEditAction
-            {
-                Name = name,
-                Color = color,
-                Deleted = false
-            }
+            LabelEditAction = action
         };
         return _syncd.SendMutationAsync(
             AppStateSchemas.LabelEdit.Collection,
@@ -70,14 +104,37 @@ public sealed class LabelsClient
         SetChatLabelAsync(labelId, chatJid, labeled: false, ct);
 
     public Task AddMessageLabelAsync(string labelId, Jid chatJid, string messageId, CancellationToken ct = default) =>
-        SetMessageLabelAsync(labelId, chatJid, messageId, labeled: true, ct);
+        SetMessageLabelAsync(labelId, chatJid, messageId, fromMe: false, participant: null, labeled: true, ct);
+
+    public Task AddMessageLabelAsync(
+        string labelId,
+        Jid chatJid,
+        string messageId,
+        bool fromMe,
+        Jid? participant = null,
+        CancellationToken ct = default) =>
+        SetMessageLabelAsync(labelId, chatJid, messageId, fromMe, participant, labeled: true, ct);
 
     public Task RemoveMessageLabelAsync(string labelId, Jid chatJid, string messageId, CancellationToken ct = default) =>
-        SetMessageLabelAsync(labelId, chatJid, messageId, labeled: false, ct);
+        SetMessageLabelAsync(labelId, chatJid, messageId, fromMe: false, participant: null, labeled: false, ct);
+
+    public Task RemoveMessageLabelAsync(
+        string labelId,
+        Jid chatJid,
+        string messageId,
+        bool fromMe,
+        Jid? participant = null,
+        CancellationToken ct = default) =>
+        SetMessageLabelAsync(labelId, chatJid, messageId, fromMe, participant, labeled: false, ct);
 
     public Task ReorderLabelsAsync(IReadOnlyList<int> sortedLabelIds, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(sortedLabelIds);
+        if (sortedLabelIds.Count == 0)
+        {
+            throw new ArgumentException("Sorted label IDs cannot be empty.", nameof(sortedLabelIds));
+        }
+
         var act = new SyncActionValue.Types.LabelReorderingAction();
         act.SortedLabelIds.AddRange(sortedLabelIds);
         var value = new SyncActionValue
@@ -91,6 +148,37 @@ public sealed class LabelsClient
             AppStateSchemas.LabelReordering.BuildIndex(),
             value,
             AppStateSchemas.LabelReordering.Version,
+            ct);
+    }
+
+    public Task SetLabelSublistAsync(int predefinedId, Jid chatJid, int subListId, CancellationToken ct = default)
+    {
+        var value = new SyncActionValue
+        {
+            Timestamp = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds(),
+            LabelSublistAction = new SyncActionValue.Types.LabelSublistAction { SubListId = subListId }
+        };
+        return _syncd.SendMutationAsync(
+            AppStateSchemas.LabelSublist.Collection,
+            SyncdMutation.Types.SyncdOperation.Set,
+            AppStateSchemas.LabelSublist.BuildIndex(predefinedId.ToString(System.Globalization.CultureInfo.InvariantCulture), chatJid.ToNonAdString()),
+            value,
+            AppStateSchemas.LabelSublist.Version,
+            ct);
+    }
+
+    public Task RemoveLabelSublistAsync(int predefinedId, Jid chatJid, CancellationToken ct = default)
+    {
+        var value = new SyncActionValue
+        {
+            Timestamp = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds()
+        };
+        return _syncd.SendMutationAsync(
+            AppStateSchemas.LabelSublist.Collection,
+            SyncdMutation.Types.SyncdOperation.Remove,
+            AppStateSchemas.LabelSublist.BuildIndex(predefinedId.ToString(System.Globalization.CultureInfo.InvariantCulture), chatJid.ToNonAdString()),
+            value,
+            AppStateSchemas.LabelSublist.Version,
             ct);
     }
 
@@ -111,7 +199,14 @@ public sealed class LabelsClient
             ct);
     }
 
-    private Task SetMessageLabelAsync(string labelId, Jid chatJid, string messageId, bool labeled, CancellationToken ct)
+    private Task SetMessageLabelAsync(
+        string labelId,
+        Jid chatJid,
+        string messageId,
+        bool fromMe,
+        Jid? participant,
+        bool labeled,
+        CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(labelId);
         ArgumentException.ThrowIfNullOrEmpty(messageId);
@@ -123,7 +218,12 @@ public sealed class LabelsClient
         return _syncd.SendMutationAsync(
             AppStateSchemas.LabelMessage.Collection,
             SyncdMutation.Types.SyncdOperation.Set,
-            AppStateSchemas.LabelMessage.BuildIndex(labelId, chatJid.ToNonAdString(), messageId, "0", "0"),
+            AppStateSchemas.LabelMessage.BuildIndex(
+                labelId,
+                chatJid.ToNonAdString(),
+                messageId,
+                fromMe ? "1" : "0",
+                participant?.ToNonAdString() ?? "0"),
             value,
             AppStateSchemas.LabelMessage.Version,
             ct);

@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Whatsapp;
 
 namespace WhatsApp.Protocol.Binary.Stanzas;
@@ -22,6 +24,12 @@ public enum BotSectionDisplayType
     Default,
     Banner,
     Carousel,
+    Hidden,
+    HScroll,
+    HScrollIcebreakers,
+    HScrollLarge,
+    HScrollSmall,
+    ListView,
 }
 
 public enum BotThemeMode
@@ -35,6 +43,7 @@ public enum BotEditType
     First,
     Inner,
     Last,
+    Full,
 }
 
 public sealed record BotStanzaInfo(
@@ -103,7 +112,8 @@ public sealed record DynamicAiMode(
     string ModeId,
     string? Title,
     string? Subtitle,
-    bool IsExperimental);
+    bool IsExperimental,
+    string? Type = null);
 
 public sealed record BotCertificateRevocationList(
     string CrlPem,
@@ -138,6 +148,7 @@ public static class BotStanzas
         "first" => BotEditType.First,
         "inner" => BotEditType.Inner,
         "last" => BotEditType.Last,
+        "full" => BotEditType.Full,
         _ => null
     };
 
@@ -216,6 +227,12 @@ public static class BotStanzas
             {
                 "banner" => BotSectionDisplayType.Banner,
                 "carousel" => BotSectionDisplayType.Carousel,
+                "hidden" => BotSectionDisplayType.Hidden,
+                "hscroll" => BotSectionDisplayType.HScroll,
+                "hscroll_icebreakers" => BotSectionDisplayType.HScrollIcebreakers,
+                "hscroll_large" => BotSectionDisplayType.HScrollLarge,
+                "hscroll_small" => BotSectionDisplayType.HScrollSmall,
+                "listview" => BotSectionDisplayType.ListView,
                 _ => BotSectionDisplayType.Default
             };
             bool showMore = string.Equals(secNode.GetAttr("show_more"), "true", StringComparison.OrdinalIgnoreCase);
@@ -359,7 +376,8 @@ public static class BotStanzas
             string? title = item.TryGetProperty("title", out JsonElement t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
             string? subtitle = item.TryGetProperty("subtitle", out JsonElement s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
             bool isExp = item.TryGetProperty("is_experimental", out JsonElement e) && e.ValueKind == JsonValueKind.True;
-            modes.Add(new DynamicAiMode(modeId, title, subtitle, isExp));
+            string? type = item.TryGetProperty("type", out JsonElement tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
+            modes.Add(new DynamicAiMode(modeId, title, subtitle, isExp, type));
         }
         return modes;
     }
@@ -387,9 +405,19 @@ public static class BotStanzas
         string crl = obj.TryGetProperty("crl", out JsonElement crlEl) && crlEl.ValueKind == JsonValueKind.String
             ? crlEl.GetString() ?? string.Empty
             : string.Empty;
-        long? nextUpdate = obj.TryGetProperty("next_update", out JsonElement nu) && nu.TryGetInt64(out long sec)
-            ? sec
-            : null;
+        long? nextUpdate = null;
+        if (obj.TryGetProperty("next_update", out JsonElement nu))
+        {
+            if (nu.ValueKind == JsonValueKind.Number && nu.TryGetInt64(out long sec))
+            {
+                nextUpdate = sec;
+            }
+            else if (nu.ValueKind == JsonValueKind.String
+                && long.TryParse(nu.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSec))
+            {
+                nextUpdate = parsedSec;
+            }
+        }
         return new BotCertificateRevocationList(crl, nextUpdate);
     }
 
@@ -531,7 +559,7 @@ public static class BotStanzas
 
         string summary = textParts.Count > 0
             ? string.Join("\n\n", textParts)
-            : (rich.UnifiedResponse?.HasData == true ? Encoding.UTF8.GetString(rich.UnifiedResponse.Data.Span) : string.Empty);
+            : (rich.UnifiedResponse?.HasData == true ? ExtractUnifiedResponsePlainText(rich.UnifiedResponse.Data.Span) : string.Empty);
 
         return new ParsedBotRichResponse(
             rich.MessageType,
@@ -539,6 +567,199 @@ public static class BotStanzas
             segments,
             rich.UnifiedResponse?.HasData == true ? rich.UnifiedResponse.Data.ToByteArray() : null);
     }
+
+    private static string ExtractUnifiedResponsePlainText(ReadOnlySpan<byte> utf8Bytes)
+    {
+        if (utf8Bytes.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        string raw = Encoding.UTF8.GetString(utf8Bytes);
+        string trimmed = raw.TrimStart();
+        if (!trimmed.StartsWith('{'))
+        {
+            return raw;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("sections", out JsonElement sections)
+                && sections.ValueKind == JsonValueKind.Array)
+            {
+                var lines = new List<string>();
+                foreach (JsonElement section in sections.EnumerateArray())
+                {
+                    if (section.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    if (section.TryGetProperty("view_model", out JsonElement vm) && vm.ValueKind == JsonValueKind.Object)
+                    {
+                        var sectionParts = new List<string>();
+                        if (vm.TryGetProperty("primitive", out JsonElement prim) && prim.ValueKind == JsonValueKind.Object)
+                        {
+                            string? pText = ExtractPrimitivePlainText(prim);
+                            if (!string.IsNullOrEmpty(pText))
+                            {
+                                sectionParts.Add(pText);
+                            }
+                        }
+                        else if (vm.TryGetProperty("primitives", out JsonElement prims) && prims.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (JsonElement item in prims.EnumerateArray())
+                            {
+                                if (item.ValueKind == JsonValueKind.Object)
+                                {
+                                    string? pText = ExtractPrimitivePlainText(item);
+                                    if (!string.IsNullOrEmpty(pText))
+                                    {
+                                        sectionParts.Add(pText);
+                                    }
+                                }
+                            }
+                        }
+                        else if (vm.TryGetProperty("text", out JsonElement vmText) && vmText.ValueKind == JsonValueKind.String)
+                        {
+                            string? t = vmText.GetString();
+                            if (!string.IsNullOrEmpty(t))
+                            {
+                                sectionParts.Add(t);
+                            }
+                        }
+
+                        if (sectionParts.Count > 0)
+                        {
+                            lines.Add(string.Join("\n", sectionParts));
+                        }
+                    }
+                }
+
+                if (lines.Count > 0)
+                {
+                    return string.Join("\n", lines);
+                }
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return raw;
+    }
+
+    private static string? ExtractPrimitivePlainText(JsonElement prim)
+    {
+        string? typeName = prim.TryGetProperty("__typename", out JsonElement tn) && tn.ValueKind == JsonValueKind.String
+            ? tn.GetString()
+            : null;
+
+        switch (typeName)
+        {
+            case "GenAICodeUXPrimitive":
+                if (prim.TryGetProperty("code_blocks", out JsonElement blocks) && blocks.ValueKind == JsonValueKind.Array)
+                {
+                    var sb = new StringBuilder();
+                    foreach (JsonElement block in blocks.EnumerateArray())
+                    {
+                        if (block.ValueKind == JsonValueKind.Object
+                            && block.TryGetProperty("content", out JsonElement content)
+                            && content.ValueKind == JsonValueKind.String)
+                        {
+                            sb.Append(content.GetString());
+                        }
+                    }
+                    string code = sb.ToString();
+                    return string.IsNullOrWhiteSpace(code) ? null : code;
+                }
+                return null;
+
+            case "GenAIMarkdownTextUXPrimitive":
+            case "FOATextPrimitive":
+                if (prim.TryGetProperty("text", out JsonElement mdText) && mdText.ValueKind == JsonValueKind.String)
+                {
+                    string stripped = StripUnifiedTextTags(mdText.GetString() ?? string.Empty);
+                    return string.IsNullOrWhiteSpace(stripped) ? null : stripped;
+                }
+                return null;
+
+            case "GenATableUXPrimitive":
+                if (prim.TryGetProperty("rows", out JsonElement rows) && rows.ValueKind == JsonValueKind.Array)
+                {
+                    var tableLines = new List<string>();
+                    foreach (JsonElement row in rows.EnumerateArray())
+                    {
+                        if (row.ValueKind == JsonValueKind.Object
+                            && row.TryGetProperty("cells", out JsonElement cells)
+                            && cells.ValueKind == JsonValueKind.Array)
+                        {
+                            var cellValues = new List<string>();
+                            foreach (JsonElement cell in cells.EnumerateArray())
+                            {
+                                if (cell.ValueKind == JsonValueKind.String)
+                                {
+                                    cellValues.Add(cell.GetString() ?? string.Empty);
+                                }
+                            }
+                            tableLines.Add(string.Join(" | ", cellValues));
+                        }
+                    }
+                    return tableLines.Count > 0 ? string.Join("\n", tableLines) : null;
+                }
+                return null;
+
+            case "GenAIBotProgressStatusPrimitive":
+            case "GenAIBotThinkingStatusPrimitive":
+            case "GenAIProductItemCardPrimitive":
+                if (prim.TryGetProperty("title", out JsonElement title) && title.ValueKind == JsonValueKind.String)
+                {
+                    string? t = title.GetString();
+                    return string.IsNullOrWhiteSpace(t) ? null : t;
+                }
+                return null;
+
+            case "GenAILatexUXPrimitive":
+                if (prim.TryGetProperty("item", out JsonElement item)
+                    && item.ValueKind == JsonValueKind.Object
+                    && item.TryGetProperty("latex_expression", out JsonElement itemExpr)
+                    && itemExpr.ValueKind == JsonValueKind.String)
+                {
+                    string? expr = itemExpr.GetString();
+                    return string.IsNullOrWhiteSpace(expr) ? null : expr;
+                }
+                if (prim.TryGetProperty("latex_expression", out JsonElement exprEl) && exprEl.ValueKind == JsonValueKind.String)
+                {
+                    string? expr = exprEl.GetString();
+                    return string.IsNullOrWhiteSpace(expr) ? null : expr;
+                }
+                return null;
+
+            case "GenAIMetadataTextPrimitive":
+                if (prim.TryGetProperty("text", out JsonElement metaText) && metaText.ValueKind == JsonValueKind.String)
+                {
+                    string? t = metaText.GetString();
+                    return string.IsNullOrWhiteSpace(t) ? null : t;
+                }
+                return null;
+
+            case null:
+                if (prim.TryGetProperty("text", out JsonElement fallbackText) && fallbackText.ValueKind == JsonValueKind.String)
+                {
+                    string? t = fallbackText.GetString();
+                    return string.IsNullOrWhiteSpace(t) ? null : t;
+                }
+                return null;
+
+            default:
+                return null;
+        }
+    }
+
+    private static string StripUnifiedTextTags(string text) =>
+        Regex.Replace(text, @"\{\{([^\s\}]+)\}\}([\s\S]*?)\{\{\/\1\}\}", "$2");
 
     private static bool TryGetDataProperty(JsonElement root, string propertyName, out JsonElement value)
     {

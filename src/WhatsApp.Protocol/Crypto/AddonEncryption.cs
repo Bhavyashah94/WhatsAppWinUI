@@ -75,6 +75,9 @@ public static class AddonEncryption
             return Array.Empty<byte>();
         }
 
+        ArgumentException.ThrowIfNullOrEmpty(stanzaId);
+        ArgumentNullException.ThrowIfNull(modificationSenderJid);
+
         byte[] stanzaBytes = Encoding.UTF8.GetBytes(stanzaId);
         byte[] senderBytes = Encoding.UTF8.GetBytes(modificationSenderJid);
         byte[] aad = new byte[stanzaBytes.Length + 1 + senderBytes.Length];
@@ -93,9 +96,14 @@ public static class AddonEncryption
         AddonModificationType type,
         ReadOnlySpan<byte> ivOverride = default)
     {
+        if (!ivOverride.IsEmpty && ivOverride.Length != IvSize)
+        {
+            throw new ArgumentException($"Add-on IV must be {IvSize} bytes.", nameof(ivOverride));
+        }
+
         byte[] key = DeriveUseCaseSecret(messageSecret32, stanzaId, parentOriginalSenderJid, modificationSenderJid, type);
         byte[] aad = BuildAad(stanzaId, modificationSenderJid, type);
-        byte[] iv = ivOverride.Length == IvSize ? ivOverride.ToArray() : RandomNumberGenerator.GetBytes(IvSize);
+        byte[] iv = ivOverride.IsEmpty ? RandomNumberGenerator.GetBytes(IvSize) : ivOverride.ToArray();
 
         byte[] output = new byte[plaintext.Length + TagSize];
         using var aes = new AesGcm(key, TagSize);
@@ -135,6 +143,18 @@ public static class AddonEncryption
     {
         ArgumentNullException.ThrowIfNull(optionName);
         return SHA256.HashData(Encoding.UTF8.GetBytes(optionName));
+    }
+
+    /// <summary>
+    /// Two-stage media poll option hash matching <c>WAWebPollOptionHashUtils.generatePollOptionHash</c>:
+    /// <c>SHA256(lowerHex(SHA256(optionName)) + mediaFileSha256Hex)</c>.
+    /// </summary>
+    public static byte[] HashPollOption(string optionName, string mediaFileSha256Hex)
+    {
+        ArgumentNullException.ThrowIfNull(optionName);
+        ArgumentException.ThrowIfNullOrEmpty(mediaFileSha256Hex);
+        string optionHex = Convert.ToHexString(HashPollOption(optionName)).ToLowerInvariant();
+        return SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(optionHex, mediaFileSha256Hex)));
     }
 
     public static (byte[] EncPayload, byte[] Iv12) EncryptPollVote(

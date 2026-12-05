@@ -103,6 +103,118 @@ public sealed class UsyncAndNotificationOrchestrationTests
     }
 
     [TestMethod]
+    public async Task UsyncClient_DeviceError_StaleTimestamp_And_EmptyUserInfo_HandleCanonicalEdgeCases()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        var cache = new LidPnCache();
+        await using var pair = new LocalWirePair();
+        await using var router = new StanzaRouter(pair.Socket, pair.Iq, new StanzaHandlers());
+
+        var primaryId = Curve25519.GenerateKeyPair();
+        Jid peerPn = Jid.Pn("15559998888");
+        await backend.Signal.SaveIdentityAsync(peerPn.ToProtocolAddress(), primaryId.PublicKey);
+        await backend.Protocol.SaveDeviceListRecordAsync(
+            peerPn.ToNonAdString(),
+            new DeviceListRecord([0u, 2u], RawId: 10, Timestamp: 1700002000, ValidIndexes: [0u, 2u], CurrentIndex: 2u));
+
+        var usync = new UsyncClient(pair.Iq, backend, cache);
+
+        // 1) Empty GetUserInfoAsync returns empty dictionary without sending an IQ.
+        IReadOnlyDictionary<string, UsyncUserResult> emptyInfo = await usync.GetUserInfoAsync([]);
+        Assert.AreEqual(0, emptyInfo.Count);
+
+        // 2) <devices><error code="500"/></devices> must preserve cached devices and not overwrite DB with [0u].
+        Task<IReadOnlyDictionary<string, ResolvedDeviceList>> errTask = usync.GetDeviceListsAsync([peerPn]);
+        Node errReq = await pair.ReadClientNodeAsync();
+        pair.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = errReq.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("usync", new Node[]
+            {
+                new("list", new Node[]
+                {
+                    new("user", new Dictionary<string, NodeValue> { ["jid"] = peerPn }, new Node[]
+                    {
+                        new("devices", new Node[]
+                        {
+                            new("error", new Dictionary<string, NodeValue> { ["code"] = "500", ["text"] = "internal-error" })
+                        })
+                    })
+                })
+            })
+        }));
+
+        IReadOnlyDictionary<string, ResolvedDeviceList> errRes = await errTask;
+        CollectionAssert.AreEqual(new uint[] { 0u, 2u }, errRes[peerPn.ToNonAdString()].DeviceIds.ToArray());
+        CollectionAssert.AreEqual(new uint[] { 0u, 2u }, (await backend.Protocol.GetDeviceListAsync(peerPn.ToNonAdString())).ToArray());
+
+        // 3) Stale key-index-list (ts 1700001000 < local 1700002000) must be ignored.
+        var staleKi = new Whatsapp.ADVKeyIndexList { RawId = 10, Timestamp = 1700001000, CurrentIndex = 1 };
+        staleKi.ValidIndexes.AddRange([0u]);
+        byte[] signedStale = PairingCrypto.SignKeyIndexList(primaryId.PrivateKey, staleKi);
+
+        Task<IReadOnlyDictionary<string, ResolvedDeviceList>> staleTask = usync.GetDeviceListsAsync([peerPn]);
+        Node staleReq = await pair.ReadClientNodeAsync();
+        pair.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = staleReq.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("usync", new Node[]
+            {
+                new("list", new Node[]
+                {
+                    new("user", new Dictionary<string, NodeValue> { ["jid"] = peerPn }, new Node[]
+                    {
+                        new("devices", new Node[]
+                        {
+                            new("key-index-list", new Dictionary<string, NodeValue> { ["ts"] = "1700001000" }, signedStale),
+                            new("device-list", new Node[]
+                            {
+                                new("device", new Dictionary<string, NodeValue> { ["id"] = "0" })
+                            })
+                        })
+                    })
+                })
+            })
+        }));
+
+        IReadOnlyDictionary<string, ResolvedDeviceList> staleRes = await staleTask;
+        CollectionAssert.AreEqual(new uint[] { 0u, 2u }, staleRes[peerPn.ToNonAdString()].DeviceIds.ToArray());
+        CollectionAssert.AreEqual(new uint[] { 0u, 2u }, (await backend.Protocol.GetDeviceListAsync(peerPn.ToNonAdString())).ToArray());
+
+        // 4) Unlisted keyIndex (even > CurrentIndex) must be dropped; only ValidIndexes are accepted.
+        var newerKi = new Whatsapp.ADVKeyIndexList { RawId = 10, Timestamp = 1700003000, CurrentIndex = 2 };
+        newerKi.ValidIndexes.AddRange([0u, 2u]);
+        byte[] signedNewer = PairingCrypto.SignKeyIndexList(primaryId.PrivateKey, newerKi);
+
+        Task<IReadOnlyDictionary<string, ResolvedDeviceList>> filterTask = usync.GetDeviceListsAsync([peerPn]);
+        Node filterReq = await pair.ReadClientNodeAsync();
+        pair.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = filterReq.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("usync", new Node[]
+            {
+                new("list", new Node[]
+                {
+                    new("user", new Dictionary<string, NodeValue> { ["jid"] = peerPn }, new Node[]
+                    {
+                        new("devices", new Node[]
+                        {
+                            new("key-index-list", new Dictionary<string, NodeValue> { ["ts"] = "1700003000" }, signedNewer),
+                            new("device-list", new Node[]
+                            {
+                                new("device", new Dictionary<string, NodeValue> { ["id"] = "0" }),
+                                new("device", new Dictionary<string, NodeValue> { ["id"] = "2", ["key-index"] = "2" }),
+                                new("device", new Dictionary<string, NodeValue> { ["id"] = "5", ["key-index"] = "9" })
+                            })
+                        })
+                    })
+                })
+            })
+        }));
+
+        IReadOnlyDictionary<string, ResolvedDeviceList> filterRes = await filterTask;
+        Assert.IsTrue(filterRes[peerPn.ToNonAdString()].AdvVerified);
+        CollectionAssert.AreEqual(new uint[] { 0u, 2u }, filterRes[peerPn.ToNonAdString()].DeviceIds.ToArray());
+    }
+
+    [TestMethod]
     public async Task ProfilePictureClient_AttachesTcToken_And_HandlesResponses()
     {
         await using var backend = new SqliteBackend(":memory:");
@@ -129,6 +241,59 @@ public sealed class UsyncAndNotificationOrchestrationTests
 
         ProfilePictureLookupResult res = await task;
         Assert.AreEqual(ProfilePictureLookupStatus.Unchanged, res.Status);
+
+        // Broadcast/status JIDs must short-circuit as NotAuthorized without sending an IQ.
+        ProfilePictureLookupResult broadcastRes = await client.GetProfilePictureAsync(new Jid("status", Server.Broadcast));
+        Assert.AreEqual(ProfilePictureLookupStatus.NotAuthorized, broadcastRes.Status);
+
+        // <iq type="error"> with 404 must be parsed via ProfilePictureIq into NotFound (not leak IqException).
+        Task<ProfilePictureLookupResult> notFoundTask = client.GetProfilePictureAsync(target);
+        Node notFoundReq = await pair.ReadClientNodeAsync();
+        pair.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = notFoundReq.GetAttr("id")!, ["type"] = "error" }, new Node[]
+        {
+            new("error", new Dictionary<string, NodeValue> { ["code"] = "404", ["text"] = "item-not-found" })
+        }));
+        ProfilePictureLookupResult notFoundRes = await notFoundTask;
+        Assert.AreEqual(ProfilePictureLookupStatus.NotFound, notFoundRes.Status);
+
+        // <iq type="error"> with 429 must be parsed into ProfilePictureIqException with backoff.
+        Task<ProfilePictureLookupResult> rateLimitTask = client.GetProfilePictureAsync(target);
+        Node rateLimitReq = await pair.ReadClientNodeAsync();
+        pair.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = rateLimitReq.GetAttr("id")!, ["type"] = "error" }, new Node[]
+        {
+            new("error", new Dictionary<string, NodeValue> { ["code"] = "429", ["text"] = "rate-overlimit", ["backoff"] = "30" })
+        }));
+        var ex = await Assert.ThrowsExceptionAsync<ProfilePictureIqException>(() => rateLimitTask);
+        Assert.AreEqual(429, ex.Code);
+        Assert.AreEqual(30, ex.BackoffSeconds);
+
+        // Community subgroup profile picture must query w:g2 addressed to the parent community JID with sub_group_jid.
+        Jid subGroup = new("120363046453356280", Server.Group);
+        Jid parentCommunity = new("120363046000000001", Server.Group);
+        Task<ProfilePictureLookupResult> subTask = client.GetProfilePictureAsync(
+            subGroup,
+            ProfilePictureType.Preview,
+            isCommunity: true,
+            parentGroupJid: parentCommunity);
+        Node subReq = await pair.ReadClientNodeAsync();
+        Assert.AreEqual("w:g2", subReq.GetAttr("xmlns"));
+        Assert.AreEqual(parentCommunity.ToString(), subReq.GetAttr("to"));
+        Assert.AreEqual(subGroup.ToString(), subReq.GetChild("pictures")?.GetChild("picture")?.GetAttr("sub_group_jid"));
+        pair.SendServerNode(new Node("iq", new Dictionary<string, NodeValue> { ["id"] = subReq.GetAttr("id")!, ["type"] = "result" }, new Node[]
+        {
+            new("pictures", null, new Node[]
+            {
+                new("picture", new Dictionary<string, NodeValue>
+                {
+                    ["id"] = "777",
+                    ["type"] = "preview",
+                    ["url"] = "https://pps.whatsapp.net/v/sub.jpg"
+                })
+            })
+        }));
+        ProfilePictureLookupResult subRes = await subTask;
+        Assert.AreEqual(ProfilePictureLookupStatus.Found, subRes.Status);
+        Assert.AreEqual("https://pps.whatsapp.net/v/sub.jpg", subRes.Picture?.Url);
     }
 
     [TestMethod]
@@ -270,6 +435,109 @@ public sealed class UsyncAndNotificationOrchestrationTests
         Assert.IsTrue(events.OfType<DisappearingModeUpdateEvent>().Any(d => d.DurationSeconds == 604800));
         Assert.IsTrue(events.OfType<UserAboutUpdateEvent>().Any(s => s.StatusText == "Busy coding"));
         Assert.IsTrue(events.OfType<MexNotificationEvent>().Any(m => m.Operation == "NotificationLidChange"));
+    }
+
+    [TestMethod]
+    public async Task NotificationRouter_CanonicalEdgeCases_DevicesAddRequiresKeyIndex_PairedLidSync_ParticipantAck_And_AccountSyncDevices()
+    {
+        await using var backend = new SqliteBackend(":memory:");
+        await using var pair = new LocalWirePair();
+        var cache = new LidPnCache();
+        var creds = await backend.Device.LoadOrCreateAsync();
+        creds.Pn = Jid.PnDevice("15559990000", 1);
+        creds.Lid = Jid.LidDevice("100000000000999", 1);
+        await backend.Device.SaveAsync(creds);
+
+        var events = new List<WhatsAppEvent>();
+        var router = new NotificationRouter(
+            backend,
+            cache,
+            creds,
+            pair.Socket,
+            pair.Iq,
+            syncd: null,
+            ev =>
+            {
+                events.Add(ev);
+                return ValueTask.CompletedTask;
+            });
+
+        // 1) w:gp2 notification with participant attribute preserves participant in ACK
+        Jid actor = Jid.Pn("15550002222");
+        await router.HandleAsync(new Node("notification", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "grp-ack-1",
+            ["type"] = "w:gp2",
+            ["from"] = new Jid("1203630002", Server.Group),
+            ["participant"] = actor
+        }, new Node[]
+        {
+            new("subject", new Dictionary<string, NodeValue> { ["subject"] = "New Name", ["s_t"] = "1700000000", ["s_o"] = actor })
+        }));
+        Node grpAck = await pair.ReadClientNodeAsync();
+        Assert.AreEqual("ack", grpAck.Tag);
+        Assert.AreEqual(actor.ToString(), grpAck.GetAttr("participant"));
+
+        // 2) devices add without signedKeyIndexBytes must NOT overwrite device list or emit event
+        Jid peerPn = Jid.Pn("15550003333");
+        Jid peerLid = Jid.Lid("100000000000333");
+        await backend.Protocol.SaveDeviceListAsync(peerPn.ToString(), [0u, 2u]);
+        await router.HandleAsync(new Node("notification", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "dev-add-nosig",
+            ["type"] = "devices",
+            ["from"] = peerPn
+        }, new Node[]
+        {
+            new("add", new Node[]
+            {
+                new("key-index-list", new Dictionary<string, NodeValue> { ["ts"] = "1700000100" }),
+                new("device", new Dictionary<string, NodeValue> { ["jid"] = Jid.PnDevice("15550003333", 3), ["key-index"] = "3" })
+            })
+        }));
+        _ = await pair.ReadClientNodeAsync();
+        CollectionAssert.AreEqual(new uint[] { 0u, 2u }, (await backend.Protocol.GetDeviceListAsync(peerPn.ToString())).ToArray());
+        Assert.IsFalse(events.OfType<DeviceNotificationEvent>().Any());
+
+        // 3) devices remove with top-level lid attribute learns mapping and updates both PN and LID device lists
+        await backend.Protocol.SaveDeviceListAsync(peerLid.ToString(), [0u, 2u]);
+        await router.HandleAsync(new Node("notification", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "dev-rem-lid",
+            ["type"] = "devices",
+            ["from"] = peerPn,
+            ["lid"] = peerLid
+        }, new Node[]
+        {
+            new("remove", new Node[]
+            {
+                new("key-index-list", new Dictionary<string, NodeValue> { ["ts"] = "1700000200" }),
+                new("device", new Dictionary<string, NodeValue> { ["jid"] = Jid.PnDevice("15550003333", 2), ["key-index"] = "2" })
+            })
+        }));
+        _ = await pair.ReadClientNodeAsync();
+        Assert.IsTrue(cache.TryGetLid(peerPn.ToString(), out string? learnedLid));
+        Assert.AreEqual(peerLid.ToString(), learnedLid);
+        CollectionAssert.AreEqual(new uint[] { 0u }, (await backend.Protocol.GetDeviceListAsync(peerPn.ToString())).ToArray());
+        CollectionAssert.AreEqual(new uint[] { 0u }, (await backend.Protocol.GetDeviceListAsync(peerLid.ToString())).ToArray());
+
+        // 4) account_sync devices saves device list for BOTH own LID and own PN
+        await router.HandleAsync(new Node("notification", new Dictionary<string, NodeValue>
+        {
+            ["id"] = "acct-dev-1",
+            ["type"] = "account_sync",
+            ["from"] = creds.Pn.Value.ToNonAd()
+        }, new Node[]
+        {
+            new("devices", new Node[]
+            {
+                new("device", new Dictionary<string, NodeValue> { ["jid"] = creds.Pn.Value.ToNonAd() }),
+                new("device", new Dictionary<string, NodeValue> { ["jid"] = Jid.PnDevice("15559990000", 5) })
+            })
+        }));
+        _ = await pair.ReadClientNodeAsync();
+        CollectionAssert.AreEqual(new uint[] { 0u, 5u }, (await backend.Protocol.GetDeviceListAsync(creds.Lid.Value.ToNonAdString())).ToArray());
+        CollectionAssert.AreEqual(new uint[] { 0u, 5u }, (await backend.Protocol.GetDeviceListAsync(creds.Pn.Value.ToNonAdString())).ToArray());
     }
 
     internal sealed class LocalWirePair : IAsyncDisposable

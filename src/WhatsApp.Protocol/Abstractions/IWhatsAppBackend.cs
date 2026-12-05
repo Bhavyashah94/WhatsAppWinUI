@@ -48,6 +48,11 @@ public interface ISignalStore
     ValueTask ClearSenderKeyDistributedAsync(string groupJid, string? userPrefix = null, CancellationToken ct = default);
 }
 
+public sealed record AppSyncCollectionMetadata(
+    string State,
+    long? FiniteFailureStartTimeMs,
+    bool IsMacMismatchFatal);
+
 /// <summary>
 /// AppState (Syncd) cryptographic state contract (sync keys, collection versions/LTHash, mutation MACs).
 /// </summary>
@@ -58,6 +63,8 @@ public interface IAppSyncStore
     ValueTask SaveSyncKeyAsync(byte[] keyId, byte[] keyData, CancellationToken ct = default);
 
     ValueTask<(ulong Version, byte[] LtHash)> GetCollectionStateAsync(string collection, CancellationToken ct = default);
+    ValueTask<AppSyncCollectionMetadata?> GetCollectionMetadataAsync(string collection, CancellationToken ct = default);
+    ValueTask SaveCollectionMetadataAsync(string collection, AppSyncCollectionMetadata metadata, CancellationToken ct = default);
     ValueTask CommitSnapshotAsync(
         string collection,
         ulong newVersion,
@@ -74,6 +81,15 @@ public interface IAppSyncStore
     ValueTask<byte[]?> GetMutationMacAsync(string collection, byte[] indexMac, CancellationToken ct = default);
 }
 
+public sealed record DeviceListRecord(
+    IReadOnlyList<uint> DeviceIds,
+    uint? RawId = null,
+    long? Timestamp = null,
+    IReadOnlyList<uint>? ValidIndexes = null,
+    uint? CurrentIndex = null,
+    long? ExpectedTs = null,
+    string? AdvAccountType = null);
+
 /// <summary>
 /// WhatsApp multi-device protocol metadata (LID/PN mapping, SKDM tracking, device lists, privacy tokens).
 /// </summary>
@@ -83,7 +99,9 @@ public interface IProtocolStore
     ValueTask<IReadOnlyList<LidPnMappingRecord>> LoadLidPnMappingsAsync(CancellationToken ct = default);
 
     ValueTask<IReadOnlyList<uint>> GetDeviceListAsync(string userJid, CancellationToken ct = default);
+    ValueTask<DeviceListRecord?> GetDeviceListRecordAsync(string userJid, CancellationToken ct = default);
     ValueTask SaveDeviceListAsync(string userJid, IReadOnlyList<uint> deviceIds, CancellationToken ct = default);
+    ValueTask SaveDeviceListRecordAsync(string userJid, DeviceListRecord record, CancellationToken ct = default);
     ValueTask DeleteDeviceListAsync(string userJid, CancellationToken ct = default);
 
     ValueTask StoreTcTokenAsync(string jid, byte[] token, long timestamp, CancellationToken ct = default);
@@ -123,6 +141,20 @@ public interface IMsgSecretStore
 /// </summary>
 public sealed record ActiveMessageRange(string ChatJid, ulong MinTimestamp, ulong MaxTimestamp);
 
+public sealed record PendingHistorySyncRecord(
+    string Id,
+    byte[] NotificationProtoBytes,
+    bool ReuploadPending,
+    long CreatedAtMs);
+
+public sealed record HistorySyncProgressState(
+    bool InitialCompleted,
+    bool RecentCompleted,
+    int LastChunkOrder,
+    int TotalChunks,
+    int LatestProgress,
+    long? PausedUntilUtcMs = null);
+
 /// <summary>
 /// Normalized conversation/contact/message history persistence and contiguity tracking.
 /// </summary>
@@ -130,18 +162,24 @@ public interface IMessageHistoryStore
 {
     ValueTask UpsertBatchAsync(HistorySyncBatch batch, CancellationToken ct = default);
     ValueTask SaveMessageAsync(MessageRecord message, CancellationToken ct = default);
+    ValueTask SaveMessageAsync(MessageRecord message, bool incrementUnread, CancellationToken ct = default);
     ValueTask<IReadOnlyList<MessageRecord>> GetMessagesAsync(string chatJid, ulong? beforeTimestamp, int limit, CancellationToken ct = default);
     ValueTask<MessageRecord?> GetMessageByIdAsync(string messageId, string? chatJid = null, CancellationToken ct = default);
     ValueTask<int> GetMessageCountAsync(string? chatJid = null, CancellationToken ct = default);
+    ValueTask<int> GetChatCountAsync(CancellationToken ct = default);
     ValueTask<ActiveMessageRange?> GetMessageRangeAsync(string chatJid, CancellationToken ct = default);
+    ValueTask<ActiveMessageRange?> GetMessageRangeAsync(string chatJid, string action, CancellationToken ct = default);
     ValueTask UpdateMessageRangeAsync(ActiveMessageRange range, CancellationToken ct = default);
+    ValueTask UpdateMessageRangeAsync(string chatJid, string action, ActiveMessageRange range, CancellationToken ct = default);
 
     ValueTask<IReadOnlyList<ChatSummary>> GetChatsAsync(int limit = 50, int offset = 0, bool? archived = null, CancellationToken ct = default);
     ValueTask<IReadOnlyList<MessageRecord>> SearchMessagesAsync(string query, string? chatJid = null, int limit = 50, CancellationToken ct = default);
     ValueTask<IReadOnlyList<ContactRecord>> SearchContactsAsync(string query, int limit = 50, CancellationToken ct = default);
+    ValueTask<ContactRecord?> GetContactAsync(string contactJid, CancellationToken ct = default);
     ValueTask UpsertContactAsync(ContactRecord contact, CancellationToken ct = default);
     ValueTask RemoveContactAsync(string contactJid, CancellationToken ct = default);
     ValueTask UpdateChatStateAsync(string chatJid, bool? pinned = null, bool? archived = null, long? muteEndTimestamp = null, bool clearMute = false, CancellationToken ct = default);
+    ValueTask UpdateChatStateAsync(string chatJid, bool? pinned, bool? archived, long? muteEndTimestamp, bool clearMute, long? pinTimestamp, CancellationToken ct = default);
     ValueTask UpsertGroupAsync(GroupMetadataRecord group, CancellationToken ct = default);
     ValueTask<GroupMetadataRecord?> GetGroupAsync(string groupJid, CancellationToken ct = default);
     ValueTask<IReadOnlyList<GroupMetadataRecord>> GetGroupsAsync(CancellationToken ct = default);
@@ -149,17 +187,30 @@ public interface IMessageHistoryStore
     ValueTask ApplyMessageEditAsync(string chatJid, string messageId, string? newText, long editedTimestampSeconds, CancellationToken ct = default);
     ValueTask MarkMessageRevokedAsync(string chatJid, string messageId, CancellationToken ct = default);
     ValueTask UpsertMessageReactionAsync(string chatJid, string messageId, string senderJid, string emoji, CancellationToken ct = default);
+    ValueTask UpsertMessageReactionAsync(string chatJid, string messageId, string senderJid, string emoji, bool fromMe, long timestampSeconds, CancellationToken ct = default);
+    ValueTask UpdateMessageStatusAsync(string chatJid, IReadOnlyList<string> messageIds, MessageStatus status, CancellationToken ct = default);
     ValueTask DeleteChatAsync(string chatJid, CancellationToken ct = default);
     ValueTask ClearChatMessagesAsync(string chatJid, bool preserveStarred = true, CancellationToken ct = default);
     ValueTask UpdateChatReadStateAsync(string chatJid, bool read, CancellationToken ct = default);
+    ValueTask UpdateChatReadStateAsync(string chatJid, bool read, long? readTimestampSeconds, CancellationToken ct = default);
     ValueTask DeleteMessageAsync(string chatJid, string messageId, CancellationToken ct = default);
     ValueTask SetMessageStarredAsync(string chatJid, string messageId, bool starred, CancellationToken ct = default);
+    ValueTask<IReadOnlyList<MessageRecord>> GetStarredMessagesAsync(int limit = 100, CancellationToken ct = default);
     ValueTask SetFavoriteChatsAsync(IReadOnlyList<string> chatJids, CancellationToken ct = default);
     ValueTask UpsertLabelAsync(LabelRecord label, CancellationToken ct = default);
     ValueTask SetChatLabelAsync(string labelId, string chatJid, bool labeled, CancellationToken ct = default);
     ValueTask ReorderLabelsAsync(IReadOnlyList<int> sortedLabelIds, CancellationToken ct = default);
     ValueTask<IReadOnlyList<LabelRecord>> GetLabelsAsync(bool includeDeleted = false, CancellationToken ct = default);
     ValueTask<IReadOnlyList<string>> GetLabelChatJidsAsync(string labelId, CancellationToken ct = default);
+
+    ValueTask EnqueuePendingHistorySyncAsync(string id, ReadOnlyMemory<byte> notificationProtoBytes, CancellationToken ct = default);
+    ValueTask EnqueuePendingHistorySyncAsync(string id, ReadOnlyMemory<byte> notificationProtoBytes, bool replaceExisting, CancellationToken ct = default);
+    ValueTask<IReadOnlyList<(string Id, byte[] NotificationProtoBytes)>> GetPendingHistorySyncsAsync(CancellationToken ct = default);
+    ValueTask<IReadOnlyList<PendingHistorySyncRecord>> GetPendingHistorySyncRecordsAsync(CancellationToken ct = default);
+    ValueTask MarkPendingHistorySyncReuploadAsync(string id, CancellationToken ct = default);
+    ValueTask CompletePendingHistorySyncAsync(string id, CancellationToken ct = default);
+    ValueTask<HistorySyncProgressState?> GetHistorySyncProgressStateAsync(CancellationToken ct = default);
+    ValueTask UpsertHistorySyncProgressStateAsync(HistorySyncProgressState state, CancellationToken ct = default);
 }
 
 /// <summary>
