@@ -30,11 +30,12 @@
             </StackPanel>
         </Grid>
 
-        <!-- Active Onboarding Stage -->
+        <!-- Active Screen Stage -->
         <Grid Grid.Row="1">
             <views:WelcomeView x:Name="WelcomeScreen" Visibility="Collapsed" />
             <views:LinkDeviceView x:Name="LinkScreen" Visibility="Collapsed" />
             <views:ConnectingView x:Name="ConnectingScreen" Visibility="Visible" />
+            <views:MainShellView x:Name="MainShellScreen" Visibility="Collapsed" />
         </Grid>
     </Grid>
 </Window>

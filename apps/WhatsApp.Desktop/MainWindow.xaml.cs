@@ -18,6 +18,7 @@ public sealed partial class MainWindow : Window
 
     private readonly OnboardingSessionController _session;
     private bool _shuttingDown;
+    private bool _allowClose;
 
     public MainWindow(OnboardingSessionController session)
     {
@@ -32,10 +33,12 @@ public sealed partial class MainWindow : Window
         WelcomeScreen.Bind(_session);
         LinkScreen.Bind(_session);
         ConnectingScreen.Bind(_session);
+        MainShellScreen.Bind(_session);
 
         ApplySnapshot(_session.Snapshot);
 
         Activated += OnWindowActivatedOnce;
+        AppWindow.Closing += OnAppWindowClosing;
         Closed += OnWindowClosed;
     }
 
@@ -115,11 +118,65 @@ public sealed partial class MainWindow : Window
     private async void OnWindowActivatedOnce(object sender, WindowActivatedEventArgs args)
     {
         Activated -= OnWindowActivatedOnce;
-        await _session.InitializeAsync().ConfigureAwait(true);
+        try
+        {
+            await _session.InitializeAsync().ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            AppDiagnostics.WriteLine(AppDiagnostics.FormatExceptionMessage("window-init", ex));
+        }
+    }
+
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_allowClose)
+        {
+            return;
+        }
+
+        // Hide the window right away so close feels instant while flushing any in-flight logout/SQLite work.
+        args.Cancel = true;
+        sender.Hide();
+        if (_shuttingDown)
+        {
+            return;
+        }
+        _ = FinishShutdownAndCloseAsync();
+    }
+
+    private async Task FinishShutdownAndCloseAsync()
+    {
+        if (!_shuttingDown)
+        {
+            _shuttingDown = true;
+            _session.PropertyChanged -= OnSessionPropertyChanged;
+            try
+            {
+                await _session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4)).ConfigureAwait(true);
+            }
+            catch
+            {
+                // Bounded shutdown wait elapsed; allow process exit cleanly.
+            }
+        }
+
+        _allowClose = true;
+        Close();
     }
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        Activated -= OnWindowActivatedOnce;
+        AppWindow.Closing -= OnAppWindowClosing;
+        Closed -= OnWindowClosed;
+
         if (_shuttingDown)
         {
             return;
@@ -145,6 +202,9 @@ public sealed partial class MainWindow : Window
                 WelcomeScreen.Visibility = Visibility.Visible;
                 LinkScreen.Visibility = Visibility.Collapsed;
                 ConnectingScreen.Visibility = Visibility.Collapsed;
+                MainShellScreen.Visibility = Visibility.Collapsed;
+                WelcomeScreen.ApplySnapshot(snapshot);
+                MainShellScreen.ApplySnapshot(snapshot);
                 break;
 
             case OnboardingState.LinkQrConnecting:
@@ -155,17 +215,25 @@ public sealed partial class MainWindow : Window
                 WelcomeScreen.Visibility = Visibility.Collapsed;
                 LinkScreen.Visibility = Visibility.Visible;
                 ConnectingScreen.Visibility = Visibility.Collapsed;
+                MainShellScreen.Visibility = Visibility.Collapsed;
+                LinkScreen.ApplySnapshot(snapshot);
+                break;
+
+            case OnboardingState.ReadyForChats:
+                WelcomeScreen.Visibility = Visibility.Collapsed;
+                LinkScreen.Visibility = Visibility.Collapsed;
+                ConnectingScreen.Visibility = Visibility.Collapsed;
+                MainShellScreen.Visibility = Visibility.Visible;
+                MainShellScreen.ApplySnapshot(snapshot);
                 break;
 
             default:
                 WelcomeScreen.Visibility = Visibility.Collapsed;
                 LinkScreen.Visibility = Visibility.Collapsed;
                 ConnectingScreen.Visibility = Visibility.Visible;
+                MainShellScreen.Visibility = Visibility.Collapsed;
+                ConnectingScreen.ApplySnapshot(snapshot);
                 break;
         }
-
-        WelcomeScreen.ApplySnapshot(snapshot);
-        LinkScreen.ApplySnapshot(snapshot);
-        ConnectingScreen.ApplySnapshot(snapshot);
     }
 }

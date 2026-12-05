@@ -8,7 +8,7 @@
     <Grid Padding="24">
         <StackPanel
             MaxWidth="420"
-            Spacing="18"
+            Spacing="16"
             HorizontalAlignment="Center"
             VerticalAlignment="Center">
 
@@ -29,7 +29,10 @@
 
             <ProgressBar
                 x:Name="SyncProgressBar"
-                Width="240"
+                Width="280"
+                Minimum="0"
+                Maximum="100"
+                Value="0"
                 IsIndeterminate="True"
                 HorizontalAlignment="Center" />
 
@@ -42,20 +45,35 @@
                 Visibility="Collapsed"
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-            <Button
-                x:Name="ActionButton"
-                Content="Try again"
-                Style="{StaticResource PillAccentButtonStyle}"
-                HorizontalAlignment="Center"
+            <TextBlock
+                x:Name="DownloadingNoticeText"
+                Text="Don't close this window. Your messages are downloading."
+                FontSize="12"
+                TextAlignment="Center"
+                TextWrapping="Wrap"
                 Visibility="Collapsed"
-                Click="ActionButton_Click" />
+                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-            <Button
-                x:Name="SignOutButton"
-                Content="Log out"
+            <StackPanel
+                Orientation="Horizontal"
+                Spacing="10"
                 HorizontalAlignment="Center"
-                Visibility="Collapsed"
-                Click="SignOutButton_Click" />
+                Margin="0,4,0,0">
+                <Button
+                    x:Name="ActionButton"
+                    Content="Try again"
+                    Style="{StaticResource PillAccentButtonStyle}"
+                    Visibility="Collapsed"
+                    Click="ActionButton_Click" />
+
+                <Button
+                    x:Name="SignOutButton"
+                    Content="Log out"
+                    CornerRadius="18"
+                    Padding="18,8"
+                    Visibility="Collapsed"
+                    Click="SignOutButton_Click" />
+            </StackPanel>
 
             <StackPanel
                 Orientation="Horizontal"

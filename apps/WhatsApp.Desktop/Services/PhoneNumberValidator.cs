@@ -145,9 +145,13 @@ public static partial class PhoneNumberValidator
                 return false;
             }
         }
-        else if (inputDigits.Length > 10 && inputDigits.StartsWith(selectedCc, StringComparison.Ordinal))
+        else if (inputDigits.Length > selectedCc.Length
+            && inputDigits.StartsWith(selectedCc, StringComparison.Ordinal)
+            && !IsPhoneNumberValid(effectiveCc, inputDigits)
+            && IsPhoneNumberValid(effectiveCc, inputDigits[selectedCc.Length..]))
         {
-            // Support pasted national+country numbers like "919876543210" when +91 is selected.
+            // Support pasted national+country numbers like "919876543210" when +91 is selected,
+            // without stripping a valid national prefix (e.g. Brazil DDD 55 in "55991234567").
             nationalDigits = inputDigits[selectedCc.Length..];
         }
 

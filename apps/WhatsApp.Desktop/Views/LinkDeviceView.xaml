@@ -7,24 +7,18 @@
 
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <Grid x:Name="LayoutRoot" Padding="24" SizeChanged="LayoutRoot_SizeChanged">
-            <!-- Frosted Acrylic Card (kept carded, balanced across both QR and Phone modes) -->
+            <!-- Elevated Card Surface (sits cleanly over Window DesktopAcrylicBackdrop) -->
             <Border
                 x:Name="LinkCard"
                 MaxWidth="700"
                 MinHeight="392"
                 HorizontalAlignment="Stretch"
                 VerticalAlignment="Center"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="1"
                 CornerRadius="12"
                 Padding="32">
-                <Border.Background>
-                    <AcrylicBrush
-                        TintColor="{ThemeResource SolidBackgroundFillColorSecondary}"
-                        TintOpacity="0.86"
-                        TintLuminosityOpacity="0.88"
-                        FallbackColor="{ThemeResource SolidBackgroundFillColorSecondary}" />
-                </Border.Background>
 
                 <Grid x:Name="CardInnerGrid" RowSpacing="24">
                     <Grid.RowDefinitions>

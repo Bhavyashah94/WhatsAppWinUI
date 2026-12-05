@@ -14,6 +14,9 @@
     <Compile Include="..\..\apps\WhatsApp.Desktop\Services\DesktopStoragePaths.cs" Link="DesktopStoragePaths.cs" />
     <Compile Include="..\..\apps\WhatsApp.Desktop\Services\CountryCallingCatalog.cs" Link="CountryCallingCatalog.cs" />
     <Compile Include="..\..\apps\WhatsApp.Desktop\Services\PhoneNumberValidator.cs" Link="PhoneNumberValidator.cs" />
+    <Compile Include="..\..\apps\WhatsApp.Desktop\Services\ChatListCoordinator.cs" Link="ChatListCoordinator.cs" />
+    <Compile Include="..\..\apps\WhatsApp.Desktop\Services\ConversationCoordinator.cs" Link="ConversationCoordinator.cs" />
+    <Compile Include="..\..\apps\WhatsApp.Desktop\Services\AppDiagnostics.cs" Link="AppDiagnostics.cs" />
     <EmbeddedResource Include="..\..\apps\WhatsApp.Desktop\Assets\WaCountriesV2.json" LogicalName="WhatsApp.Desktop.Assets.WaCountriesV2.json" />
   </ItemGroup>
 

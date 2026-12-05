@@ -30,19 +30,51 @@ public sealed partial class LinkDeviceView : UserControl
     private DateTimeOffset? _pairCodeExpiresAtUtc;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _qrCountdownTimer;
     private bool _pairCodeExpiryNotified;
+    private bool? _lastCompactMode;
+    private bool _isUnloaded;
+    private bool _isSubmittingPhone;
+    private CancellationTokenSource? _copyResetCts;
 
     public LinkDeviceView()
     {
         InitializeComponent();
-        _selectedCountry = CountryCallingCatalog.ResolveByIsoOrDefault(null);
-        CountryListView.ItemsSource = CountryCallingCatalog.All;
+        _selectedCountry = new CountryDialEntry("US", 1, "United States");
         ApplySelectedCountry(_selectedCountry, manual: false);
+        Loaded += LinkDeviceView_Loaded;
         Unloaded += LinkDeviceView_Unloaded;
+        _ = WarmUpCountryCatalogAsync();
+    }
+
+    private void LinkDeviceView_Loaded(object sender, RoutedEventArgs e)
+    {
+        _isUnloaded = false;
+    }
+
+    private async Task WarmUpCountryCatalogAsync()
+    {
+        try
+        {
+            CountryDialEntry resolved = await Task.Run(() => CountryCallingCatalog.ResolveByIsoOrDefault(null)).ConfigureAwait(true);
+            if (_isUnloaded)
+            {
+                return;
+            }
+            if (!_countryManuallyChosen && string.IsNullOrWhiteSpace(_session?.Snapshot.DetectedCountryIso))
+            {
+                ApplySelectedCountry(resolved, manual: false);
+            }
+        }
+        catch
+        {
+            // Default country fallback ("US") is already applied.
+        }
     }
 
     private void LinkDeviceView_Unloaded(object sender, RoutedEventArgs e)
     {
+        _isUnloaded = true;
         StopAllCountdowns();
+        CancelCopyResetTimer();
     }
 
     public void Bind(OnboardingSessionController session)
@@ -79,6 +111,11 @@ public sealed partial class LinkDeviceView : UserControl
     private void LayoutRoot_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         bool compact = e.NewSize.Width < CompactThreshold;
+        if (_lastCompactMode == compact)
+        {
+            return;
+        }
+        _lastCompactMode = compact;
         ApplyResponsiveLayout(compact);
     }
 
@@ -152,6 +189,7 @@ public sealed partial class LinkDeviceView : UserControl
                 _renderedQrData = null;
                 StopQrCountdown();
                 SetQrSurfaceWhite(false);
+                QrImage.Source = null;
                 QrImage.Visibility = Visibility.Collapsed;
                 QrLoadingPanel.Visibility = Visibility.Visible;
                 QrLoadingText.Text = snapshot.StatusText;
@@ -255,6 +293,11 @@ public sealed partial class LinkDeviceView : UserControl
 
     private void UpdateAllCountdowns()
     {
+        if (_isUnloaded)
+        {
+            return;
+        }
+
         if (_qrExpiresAtUtc is { } qrExp)
         {
             int remainingSec = Math.Max(0, (int)Math.Ceiling((qrExp - DateTimeOffset.UtcNow).TotalSeconds));
@@ -302,6 +345,8 @@ public sealed partial class LinkDeviceView : UserControl
 
         if (!codeReady)
         {
+            _currentCode = null;
+            CancelCopyResetTimer();
             StopPairCodeCountdown();
             _hasPhoneError = !string.IsNullOrEmpty(snapshot.ErrorDetail);
             if (_hasPhoneError)
@@ -329,6 +374,7 @@ public sealed partial class LinkDeviceView : UserControl
 
             if (!string.Equals(_currentCode, snapshot.PairCode, StringComparison.Ordinal))
             {
+                CancelCopyResetTimer();
                 _currentCode = snapshot.PairCode;
                 RebuildCodeTiles(snapshot.PairCode!);
                 CopyCodeButton.Content = "Copy code";
@@ -434,10 +480,18 @@ public sealed partial class LinkDeviceView : UserControl
     {
         try
         {
-            using var gen = new QRCodeGenerator();
-            using QRCodeData data = gen.CreateQrCode(qrData, QRCodeGenerator.ECCLevel.L);
-            using var png = new PngByteQRCode(data);
-            byte[] pngBytes = png.GetGraphic(8, drawQuietZones: false);
+            byte[] pngBytes = await Task.Run(() =>
+            {
+                using var gen = new QRCodeGenerator();
+                using QRCodeData data = gen.CreateQrCode(qrData, QRCodeGenerator.ECCLevel.L);
+                using var png = new PngByteQRCode(data);
+                return png.GetGraphic(8, drawQuietZones: false);
+            }).ConfigureAwait(true);
+
+            if (_isUnloaded || !string.Equals(_renderedQrData, qrData, StringComparison.Ordinal))
+            {
+                return;
+            }
 
             using var stream = new InMemoryRandomAccessStream();
             await stream.WriteAsync(pngBytes.AsBuffer());
@@ -446,7 +500,7 @@ public sealed partial class LinkDeviceView : UserControl
             var bitmap = new BitmapImage();
             await bitmap.SetSourceAsync(stream);
 
-            if (string.Equals(_renderedQrData, qrData, StringComparison.Ordinal))
+            if (!_isUnloaded && string.Equals(_renderedQrData, qrData, StringComparison.Ordinal))
             {
                 QrImage.Source = bitmap;
                 QrImage.Visibility = Visibility.Visible;
@@ -454,6 +508,10 @@ public sealed partial class LinkDeviceView : UserControl
         }
         catch (Exception ex)
         {
+            if (_isUnloaded || !string.Equals(_renderedQrData, qrData, StringComparison.Ordinal))
+            {
+                return;
+            }
             SetQrSurfaceWhite(false);
             QrLoadingPanel.Visibility = Visibility.Visible;
             QrLoadingText.Text = $"Could not display QR: {ex.Message}";
@@ -529,12 +587,15 @@ public sealed partial class LinkDeviceView : UserControl
         args.Cancel = true;
 
         // If user pasted multi-character formatted text with extra labels/punctuation (e.g. "Tel: +91 98765.43210"),
-        // apply the extracted digits/separators cleanly instead of discarding the whole paste.
-        bool looksLikePaste = args.NewText.Length - sender.Text.Length > 1;
-        if (looksLikePaste && !string.IsNullOrEmpty(sanitized))
+        // apply the extracted digits/separators cleanly instead of discarding the paste.
+        if (!string.IsNullOrEmpty(sanitized) && !string.Equals(sanitized, sender.Text, StringComparison.Ordinal))
         {
             DispatcherQueue.TryEnqueue(() =>
             {
+                if (_isUnloaded)
+                {
+                    return;
+                }
                 PhoneNumberBox.Text = sanitized;
                 PhoneNumberBox.SelectionStart = sanitized.Length;
             });
@@ -546,6 +607,7 @@ public sealed partial class LinkDeviceView : UserControl
         Span<char> buffer = raw.Length <= 64 ? stackalloc char[raw.Length] : new char[raw.Length];
         int written = 0;
         int digitCount = 0;
+        bool hasPlus = false;
 
         for (int i = 0; i < raw.Length; i++)
         {
@@ -559,12 +621,13 @@ public sealed partial class LinkDeviceView : UserControl
                 digitCount++;
                 buffer[written++] = c;
             }
-            else if (c is ' ' or '-' or '(' or ')')
+            else if (c is ' ' or '-' or '(' or ')' && written > 0)
             {
                 buffer[written++] = c;
             }
-            else if (c == '+' && written == 0)
+            else if (c == '+' && digitCount == 0 && !hasPlus)
             {
+                hasPlus = true;
                 buffer[written++] = c;
             }
         }
@@ -598,34 +661,101 @@ public sealed partial class LinkDeviceView : UserControl
 
     private async void BackButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_session is not null)
+        if (_session is null || !BackButton.IsEnabled)
+        {
+            return;
+        }
+
+        BackButton.IsEnabled = false;
+        try
         {
             await _session.NavigateBackFromLinkAsync().ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (!_isUnloaded)
+            {
+                BackButton.IsEnabled = true;
+            }
         }
     }
 
     private async void ReloadQrButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_session is not null)
+        if (_session is null || !ReloadQrButton.IsEnabled)
+        {
+            return;
+        }
+
+        ReloadQrButton.IsEnabled = false;
+        try
         {
             await _session.ReloadQrAsync().ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (!_isUnloaded)
+            {
+                ReloadQrButton.IsEnabled = true;
+            }
         }
     }
 
     private async void SwitchToPhoneButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_session is not null)
+        if (_session is null || !SwitchToPhoneButton.IsEnabled)
+        {
+            return;
+        }
+
+        SwitchToPhoneButton.IsEnabled = false;
+        try
         {
             await _session.SwitchToPhoneModeAsync().ConfigureAwait(true);
+            if (!_isUnloaded)
+            {
+                PhoneNumberBox.Focus(FocusState.Programmatic);
+            }
         }
-        PhoneNumberBox.Focus(FocusState.Programmatic);
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (!_isUnloaded)
+            {
+                SwitchToPhoneButton.IsEnabled = true;
+            }
+        }
     }
 
     private async void SwitchToQrButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_session is not null)
+        if (_session is null || !SwitchToQrButton.IsEnabled)
+        {
+            return;
+        }
+
+        SwitchToQrButton.IsEnabled = false;
+        try
         {
             await _session.SwitchToQrModeAsync().ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (!_isUnloaded)
+            {
+                SwitchToQrButton.IsEnabled = true;
+            }
         }
     }
 
@@ -642,11 +772,12 @@ public sealed partial class LinkDeviceView : UserControl
 
     private async Task SubmitPhoneCodeAsync()
     {
-        if (_session is null)
+        if (_session is null || _isSubmittingPhone)
         {
             return;
         }
 
+        _isSubmittingPhone = true;
         string countryCode = _selectedCountry.CallingCode.ToString(CultureInfo.InvariantCulture);
         string countryName = _selectedCountry.Name;
         string number = PhoneNumberBox.Text;
@@ -658,12 +789,26 @@ public sealed partial class LinkDeviceView : UserControl
         {
             await _session.RequestPhonePairCodeAsync(countryCode, number, countryName).ConfigureAwait(true);
         }
+        catch (OperationCanceledException)
+        {
+        }
         finally
         {
-            RequestCodeButton.IsEnabled = true;
-            PhoneBusyRing.IsActive = false;
-            PhoneBusyRing.Visibility = Visibility.Collapsed;
+            _isSubmittingPhone = false;
+            if (!_isUnloaded)
+            {
+                RequestCodeButton.IsEnabled = true;
+                PhoneBusyRing.IsActive = false;
+                PhoneBusyRing.Visibility = Visibility.Collapsed;
+            }
         }
+    }
+
+    private void CancelCopyResetTimer()
+    {
+        _copyResetCts?.Cancel();
+        _copyResetCts?.Dispose();
+        _copyResetCts = null;
     }
 
     private async void CopyCodeButton_Click(object sender, RoutedEventArgs e)
@@ -673,20 +818,46 @@ public sealed partial class LinkDeviceView : UserControl
             return;
         }
 
-        var pkg = new DataPackage();
-        pkg.SetText(_currentCode);
-        Clipboard.SetContent(pkg);
-        CopyCodeButton.Content = "Copied";
-        await Task.Delay(2000).ConfigureAwait(true);
-        if (CopyCodeButton.Content is string s && s == "Copied")
+        try
         {
-            CopyCodeButton.Content = "Copy code";
+            var pkg = new DataPackage();
+            pkg.SetText(_currentCode);
+            Clipboard.SetContent(pkg);
+        }
+        catch
+        {
+            return;
+        }
+
+        CancelCopyResetTimer();
+        var cts = new CancellationTokenSource();
+        _copyResetCts = cts;
+        CopyCodeButton.Content = "Copied";
+
+        try
+        {
+            await Task.Delay(2000, cts.Token).ConfigureAwait(true);
+            if (!cts.Token.IsCancellationRequested && !_isUnloaded && CopyCodeButton.Content is string s && s == "Copied")
+            {
+                CopyCodeButton.Content = "Copy code";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_copyResetCts, cts))
+            {
+                _copyResetCts = null;
+            }
+            cts.Dispose();
         }
     }
 
     private async void RegenerateCodeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_session is null)
+        if (_session is null || !RegenerateCodeButton.IsEnabled)
         {
             return;
         }
@@ -696,19 +867,45 @@ public sealed partial class LinkDeviceView : UserControl
         {
             await _session.RegeneratePairCodeAsync().ConfigureAwait(true);
         }
+        catch (OperationCanceledException)
+        {
+        }
         finally
         {
-            RegenerateCodeButton.IsEnabled = true;
+            if (!_isUnloaded)
+            {
+                RegenerateCodeButton.IsEnabled = true;
+            }
         }
     }
 
     private async void NewCodeButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_session is null || !NewCodeButton.IsEnabled)
+        {
+            return;
+        }
+
+        NewCodeButton.IsEnabled = false;
         _currentCode = null;
-        if (_session is not null)
+        CancelCopyResetTimer();
+        try
         {
             await _session.ChangePhoneNumberAsync().ConfigureAwait(true);
-            PhoneNumberBox.Focus(FocusState.Programmatic);
+            if (!_isUnloaded)
+            {
+                PhoneNumberBox.Focus(FocusState.Programmatic);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (!_isUnloaded)
+            {
+                NewCodeButton.IsEnabled = true;
+            }
         }
     }
 }
