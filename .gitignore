@@ -28,6 +28,13 @@ TestResults/
 reference/
 docs/whatsapp-rust-docs/
 .agents/
+.canon_tmp/
+tools/*.pkl
+tools/canon_audit/
+tools/canon_audit_recovered.json
+tools/canon_mechanical_diff.json
+tools/src_inventory.json
+tools/canon_map.json
 
 # OS files
 Thumbs.db
